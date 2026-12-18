@@ -1,0 +1,20 @@
+[package]
+name = "img-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "img"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+clap_complete.workspace = true
+img-core = { path = "../img-core" }
+schemars.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

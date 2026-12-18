@@ -1,0 +1,350 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
+use tempfile::NamedTempFile;
+
+use crate::error::JobError;
+use crate::planner::canonical_path;
+use crate::processor::ImageProcessor;
+use crate::types::{
+    Job, JobOutcome, JobResult, OptimizationSummary, OptimizeConfig, RelocationStatus, ResizeSpec,
+    SizeMetrics,
+};
+
+struct InternalOutcome {
+    result: JobResult,
+    is_oversized_variant: bool,
+}
+
+pub fn execute(
+    config: &OptimizeConfig,
+    jobs: Vec<Job>,
+    processor: &(dyn ImageProcessor + Sync),
+) -> Vec<JobResult> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(config.concurrency.max(1))
+        .build();
+
+    let Ok(pool) = pool else {
+        return jobs
+            .into_iter()
+            .map(|job| JobResult {
+                source: job.source,
+                output: job.output,
+                archive: job.archive,
+                resize: job.resize,
+                relocation: None,
+                outcome: JobOutcome::Failed {
+                    error: "failed to initialize worker pool".to_owned(),
+                },
+            })
+            .collect();
+    };
+
+    let mut outcomes: Vec<InternalOutcome> = pool.install(|| {
+        jobs.into_par_iter()
+            .map(|job| run_single_job(config, job, processor))
+            .collect()
+    });
+
+    if !config.dry_run && config.move_dir.is_some() {
+        let mut by_source: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+        for (idx, item) in outcomes.iter().enumerate() {
+            by_source
+                .entry(item.result.source.clone())
+                .or_default()
+                .push(idx);
+        }
+
+        let eligible: Vec<(PathBuf, PathBuf)> = by_source
+            .iter()
+            .filter_map(|(source, indices)| {
+                let first = &outcomes[indices[0]].result;
+                let archive = first.archive.as_ref()?;
+
+                let primary_optimized = indices.iter().any(|&i| {
+                    let r = &outcomes[i].result;
+                    r.resize == ResizeSpec::Configured
+                        && matches!(r.outcome, JobOutcome::Optimized { .. })
+                });
+                if !primary_optimized {
+                    return None;
+                }
+
+                let all_ok_or_oversized = indices.iter().all(|&i| {
+                    matches!(outcomes[i].result.outcome, JobOutcome::Optimized { .. })
+                        || outcomes[i].is_oversized_variant
+                });
+                if !all_ok_or_oversized {
+                    return None;
+                }
+
+                Some((source.clone(), archive.clone()))
+            })
+            .collect();
+
+        let relocations: HashMap<PathBuf, RelocationStatus> = pool.install(|| {
+            eligible
+                .into_par_iter()
+                .map(|(source, archive)| {
+                    let status = relocate_source(&source, &archive);
+                    (source, status)
+                })
+                .collect()
+        });
+
+        for item in &mut outcomes {
+            if let Some(status) = relocations.get(&item.result.source) {
+                item.result.relocation = Some(status.clone());
+            }
+        }
+    }
+
+    outcomes.into_iter().map(|item| item.result).collect()
+}
+
+fn into_outcome(job: Job, outcome: JobOutcome, is_oversized_variant: bool) -> InternalOutcome {
+    InternalOutcome {
+        result: JobResult {
+            source: job.source,
+            output: job.output,
+            archive: job.archive,
+            resize: job.resize,
+            relocation: None,
+            outcome,
+        },
+        is_oversized_variant,
+    }
+}
+
+fn run_single_job(
+    config: &OptimizeConfig,
+    job: Job,
+    processor: &(dyn ImageProcessor + Sync),
+) -> InternalOutcome {
+    if !config.dry_run && !config.overwrite && job.output.exists() {
+        return into_outcome(job, JobOutcome::Skipped, false);
+    }
+
+    let input_info = match processor.validate_input(&job, config) {
+        Ok(info) => info,
+        Err(JobError::OversizedVariant(msg)) => {
+            return into_outcome(job, JobOutcome::Failed { error: msg }, true);
+        }
+        Err(JobError::Failed(msg)) => {
+            return into_outcome(job, JobOutcome::Failed { error: msg }, false);
+        }
+    };
+
+    if config.dry_run {
+        return into_outcome(job, JobOutcome::Planned, false);
+    }
+
+    let Some(parent) = job.output.parent().map(Path::to_path_buf) else {
+        let error = format!("Output path has no parent: {}", job.output.display());
+        return into_outcome(job, JobOutcome::Failed { error }, false);
+    };
+
+    match canonical_path(&parent) {
+        Ok(real_parent) if real_parent == parent => {}
+        Ok(_) => {
+            let error = format!("Output parent contains a symbolic link: {}", parent.display());
+            return into_outcome(job, JobOutcome::Failed { error }, false);
+        }
+        Err(err) => {
+            return into_outcome(
+                job,
+                JobOutcome::Failed {
+                    error: err.to_string(),
+                },
+                false,
+            );
+        }
+    }
+
+    if let Err(err) = fs::create_dir_all(&parent) {
+        let error = format!(
+            "Failed to create output directory {}: {err}",
+            parent.display()
+        );
+        return into_outcome(job, JobOutcome::Failed { error }, false);
+    }
+
+    let input_bytes = match fs::metadata(&job.source) {
+        Ok(meta) => meta.len(),
+        Err(err) => {
+            let error = format!("Failed to stat source {}: {err}", job.source.display());
+            return into_outcome(job, JobOutcome::Failed { error }, false);
+        }
+    };
+
+    let output_bytes = match processor.encode(&job, config, &input_info) {
+        Ok(bytes) => bytes,
+        Err(JobError::OversizedVariant(msg)) => {
+            return into_outcome(job, JobOutcome::Failed { error: msg }, true);
+        }
+        Err(JobError::Failed(msg)) => {
+            return into_outcome(job, JobOutcome::Failed { error: msg }, false);
+        }
+    };
+
+    let out_len = output_bytes.len() as u64;
+    if config.only_smaller && out_len >= input_bytes {
+        return into_outcome(job, JobOutcome::Skipped, false);
+    }
+
+    if let Err(err) = write_atomic(&parent, &job.output, &output_bytes, config.overwrite) {
+        return into_outcome(job, JobOutcome::Failed { error: err }, false);
+    }
+
+    into_outcome(
+        job,
+        JobOutcome::Optimized {
+            bytes: out_len,
+            metrics: SizeMetrics::new(input_bytes, out_len),
+        },
+        false,
+    )
+}
+
+fn write_atomic(parent: &Path, dest: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
+    let mut tmp = NamedTempFile::new_in(parent)
+        .map_err(|e| format!("Failed to create staging file in {}: {e}", parent.display()))?;
+    tmp.write_all(bytes)
+        .map_err(|e| format!("Failed to write staging file for {}: {e}", dest.display()))?;
+    tmp.flush()
+        .map_err(|e| format!("Failed to flush staging file for {}: {e}", dest.display()))?;
+
+    if overwrite {
+        tmp.persist(dest)
+            .map_err(|e| format!("Failed to persist {}: {}", dest.display(), e.error))?;
+    } else {
+        tmp.persist_noclobber(dest)
+            .map_err(|e| format!("Failed to persist {}: {}", dest.display(), e.error))?;
+    }
+
+    Ok(())
+}
+
+fn relocate_source(source: &Path, archive: &Path) -> RelocationStatus {
+    let fail = |error: String| RelocationStatus::Failed {
+        destination: archive.to_path_buf(),
+        error,
+    };
+
+    let Some(parent) = archive.parent() else {
+        return fail(format!(
+            "Archive path has no parent: {}",
+            archive.display()
+        ));
+    };
+
+    match canonical_path(parent) {
+        Ok(real_parent) if real_parent == parent => {}
+        Ok(_) => {
+            return fail(format!(
+                "Archive parent contains a symbolic link: {}",
+                parent.display()
+            ));
+        }
+        Err(err) => return fail(err.to_string()),
+    }
+
+    if let Err(err) = fs::create_dir_all(parent) {
+        return fail(format!(
+            "Failed to create archive directory {}: {err}",
+            parent.display()
+        ));
+    }
+
+    let mut tmp = match NamedTempFile::new_in(parent) {
+        Ok(tmp) => tmp,
+        Err(err) => {
+            return fail(format!(
+                "Failed to create archive staging file in {}: {err}",
+                parent.display()
+            ));
+        }
+    };
+
+    let mut src_file = match fs::File::open(source) {
+        Ok(file) => file,
+        Err(err) => {
+            return fail(format!(
+                "Failed to open source {} for archival: {err}",
+                source.display()
+            ));
+        }
+    };
+
+    if let Err(err) = std::io::copy(&mut src_file, tmp.as_file_mut()) {
+        return fail(format!(
+            "Failed to copy {} to archive staging: {err}",
+            source.display()
+        ));
+    }
+
+    if let Err(err) = tmp.as_file_mut().flush() {
+        return fail(format!(
+            "Failed to flush archive staging for {}: {err}",
+            archive.display()
+        ));
+    }
+
+    if let Err(err) = tmp.persist_noclobber(archive) {
+        return fail(format!(
+            "Failed to publish archive {}: {}",
+            archive.display(),
+            err.error
+        ));
+    }
+
+    if let Err(err) = fs::remove_file(source) {
+        return fail(format!(
+            "Archived to {} but failed to remove source {}: {err}",
+            archive.display(),
+            source.display()
+        ));
+    }
+
+    RelocationStatus::Moved {
+        destination: archive.to_path_buf(),
+    }
+}
+
+pub fn summarize(results: &[JobResult]) -> OptimizationSummary {
+    let mut optimized = 0usize;
+    let mut skipped = 0usize;
+    let mut planned = 0usize;
+    let mut failed = 0usize;
+    let mut input_bytes = 0u64;
+    let mut output_bytes = 0u64;
+
+    for result in results {
+        match &result.outcome {
+            JobOutcome::Optimized { metrics, .. } => {
+                optimized += 1;
+                input_bytes = input_bytes.saturating_add(metrics.input_bytes);
+                output_bytes = output_bytes.saturating_add(metrics.output_bytes);
+            }
+            JobOutcome::Skipped => skipped += 1,
+            JobOutcome::Planned => planned += 1,
+            JobOutcome::Failed { .. } => failed += 1,
+        }
+    }
+
+    OptimizationSummary {
+        optimized,
+        skipped,
+        planned,
+        failed,
+        metrics: SizeMetrics::new(input_bytes, output_bytes),
+    }
+}
