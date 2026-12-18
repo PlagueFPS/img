@@ -1,0 +1,17 @@
+[package]
+name = "img-webp"
+version.workspace = true
+edition.workspace = true
+license = "MIT AND BSD-3-Clause"
+repository.workspace = true
+
+[dependencies]
+img-highway = { path = "../img-highway" }
+thiserror.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+webp = "0.3"
+
+[lints]
+workspace = true
