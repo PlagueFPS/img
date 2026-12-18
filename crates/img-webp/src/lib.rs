@@ -14,28 +14,10 @@
 )]
 #![warn(unused_must_use)]
 
-// Adapted upstream Bun codec modules: keep diffs minimal while enforcing
+// Adapted upstream Bun codec modules: allow pedantic style lints so newer Rust
+// releases do not break CI on upstream-derived code, while still enforcing
 // `#![forbid(unsafe_code)]`, `correctness = deny`, and no-panic indexing lints.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::doc_markdown,
-    clippy::enum_glob_use,
-    clippy::float_cmp,
-    clippy::if_not_else,
-    clippy::inline_always,
-    clippy::large_stack_arrays,
-    clippy::match_bool,
-    clippy::match_same_arms,
-    clippy::needless_bitwise_bool,
-    clippy::needless_for_each,
-    clippy::similar_names,
-    clippy::struct_field_names,
-    clippy::type_complexity,
-    clippy::unnecessary_wraps
-)]
+#[allow(clippy::pedantic, clippy::complexity, clippy::style)]
 #[path = "."]
 mod codec {
     pub(crate) mod alpha;
