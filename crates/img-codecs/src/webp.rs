@@ -3,10 +3,10 @@ use img_parts::riff::RiffContent;
 use img_parts::webp::WebP;
 
 use crate::error::CodecError;
-use crate::metadata::{extract_webp_metadata, inject_webp_metadata};
+use crate::metadata::{extract_webp_metadata, inject_webp_metadata, parse_exif_orientation};
 use crate::registry::FormatCodec;
 use crate::types::{
-    DecodeOptions, DecodedImage, EncodeInput, EncodeOptions, InputFormat, ProbeInfo,
+    DecodeOptions, DecodedImage, EncodeInput, EncodeOptions, ImageMetadata, InputFormat, ProbeInfo,
     check_pixel_limit, try_alloc_rgba,
 };
 
@@ -202,5 +202,136 @@ impl FormatCodec for LibWebpCodec {
         } else {
             Ok(out)
         }
+    }
+}
+
+/// High-speed WebP codec backed by `img-webp` (adapted Bun safe-Rust + Google Highway SIMD)
+/// for all probes, decodes, and default `--effort 4` encodes, falling back to `LibWebpCodec`
+/// (`thread_level = 1`) when `--effort != 4`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HighwayWebpCodec;
+
+fn map_img_webp_decode_err(err: img_webp::Error) -> CodecError {
+    match err {
+        img_webp::Error::AnimatedNotSupported => CodecError::UnsupportedAnimatedWebp,
+        img_webp::Error::TooManyPixels {
+            width,
+            height,
+            max_pixels,
+        } => CodecError::ImageTooLarge {
+            width,
+            height,
+            pixels: u64::from(width) * u64::from(height),
+            max_pixels,
+        },
+        other => CodecError::Decode {
+            format: "webp",
+            message: other.to_string(),
+        },
+    }
+}
+
+impl FormatCodec for HighwayWebpCodec {
+    fn probe(&self, bytes: &[u8], options: &DecodeOptions) -> Result<ProbeInfo, CodecError> {
+        let info = img_webp::probe(bytes).map_err(map_img_webp_decode_err)?;
+        check_pixel_limit(info.width, info.height, options.max_pixels)?;
+
+        let orientation = if info.has_exif {
+            parse_webp_container(bytes)
+                .map_or(1, |w| extract_webp_metadata(&w).orientation)
+        } else {
+            1
+        };
+
+        let frame_count = if info.animated {
+            parse_webp_container(bytes)
+                .map_or(2, |w| {
+                    u32::try_from(w.chunks_by_id(CHUNK_ANMF).count()).unwrap_or(u32::MAX)
+                })
+                .max(2)
+        } else {
+            1
+        };
+
+        Ok(ProbeInfo {
+            format: InputFormat::Webp,
+            width: info.width,
+            height: info.height,
+            has_alpha: info.has_alpha,
+            orientation,
+            animated: info.animated,
+            frame_count,
+            frame_delays_ms: Vec::new(),
+            loop_count: 0,
+            has_exif: info.has_exif,
+            has_icc: info.has_icc,
+            has_xmp: info.has_xmp,
+        })
+    }
+
+    fn decode(&self, bytes: &[u8], options: &DecodeOptions) -> Result<DecodedImage, CodecError> {
+        let decoded =
+            img_webp::decode(bytes, options.max_pixels).map_err(map_img_webp_decode_err)?;
+        let orientation = decoded
+            .metadata
+            .exif
+            .as_deref()
+            .map_or(1, parse_exif_orientation);
+
+        Ok(DecodedImage {
+            width: decoded.width,
+            height: decoded.height,
+            rgba: decoded.rgba,
+            has_alpha: decoded.has_alpha,
+            metadata: ImageMetadata {
+                icc: decoded.metadata.icc,
+                exif: decoded.metadata.exif,
+                xmp: decoded.metadata.xmp,
+                orientation,
+            },
+            animation: None,
+        })
+    }
+
+    fn encode(
+        &self,
+        image: &EncodeInput<'_>,
+        options: &EncodeOptions,
+    ) -> Result<Vec<u8>, CodecError> {
+        if image.animation.is_some() {
+            return Err(CodecError::UnsupportedOption(
+                "Animated WebP output is not supported. Use --format gif for animated inputs."
+                    .to_owned(),
+            ));
+        }
+
+        if options.effort != 4 {
+            return LibWebpCodec.encode(image, options);
+        }
+
+        let compression = if options.lossless {
+            img_webp::Compression::Lossless
+        } else {
+            img_webp::Compression::Lossy {
+                quality: options.quality.min(100),
+            }
+        };
+
+        let metadata = if options.preserve_metadata {
+            img_webp::WebpMetadata {
+                icc: image.metadata.icc.as_deref(),
+                exif: image.metadata.exif.as_deref(),
+                xmp: image.metadata.xmp.as_deref(),
+            }
+        } else {
+            img_webp::WebpMetadata::default()
+        };
+
+        img_webp::encode(image.rgba, image.width, image.height, compression, metadata).map_err(
+            |err| CodecError::Encode {
+                format: "webp",
+                message: err.to_string(),
+            },
+        )
     }
 }

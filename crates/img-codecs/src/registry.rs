@@ -13,7 +13,7 @@ use crate::tiff::TiffCodec;
 use crate::types::{
     DecodeOptions, DecodedImage, EncodeInput, EncodeOptions, InputFormat, ProbeInfo,
 };
-use crate::webp::LibWebpCodec;
+use crate::webp::HighwayWebpCodec;
 
 pub trait FormatCodec: Send + Sync {
     fn probe(&self, bytes: &[u8], options: &DecodeOptions) -> Result<ProbeInfo, CodecError>;
@@ -39,7 +39,7 @@ pub struct CodecRegistry {
 impl Default for CodecRegistry {
     fn default() -> Self {
         Self {
-            webp: Arc::new(LibWebpCodec),
+            webp: Arc::new(HighwayWebpCodec),
             avif: Arc::new(AvifCodec),
             jpeg: Arc::new(JpegCodec),
             png: Arc::new(PngCodec),
