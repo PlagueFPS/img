@@ -19,6 +19,7 @@ fn build_decoder_options(max_pixels: u64) -> DecoderOptions {
     let max_dim = usize::try_from(max_pixels.min(usize::MAX as u64)).unwrap_or(usize::MAX);
     DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::RGBA)
+        .set_strict_mode(true)
         .set_max_width(max_dim)
         .set_max_height(max_dim)
 }

@@ -338,7 +338,7 @@ pub struct InputInfo {
     pub height: u32,
     pub animated: bool,
     pub frame_delays_ms: Vec<u32>,
-    pub loop_count: u16,
+    pub loop_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

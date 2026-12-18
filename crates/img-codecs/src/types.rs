@@ -164,7 +164,7 @@ pub struct Frame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnimationData {
     pub frames: Vec<Frame>,
-    pub loop_count: u16,
+    pub loop_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,7 +187,7 @@ pub struct ProbeInfo {
     pub animated: bool,
     pub frame_count: u32,
     pub frame_delays_ms: Vec<u32>,
-    pub loop_count: u16,
+    pub loop_count: u32,
     pub has_exif: bool,
     pub has_icc: bool,
     pub has_xmp: bool,

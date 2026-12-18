@@ -101,6 +101,14 @@ impl ImageProcessor for PipelineProcessor {
                     job.source.display()
                 )));
             }
+
+            if probe.loop_count > 65_535 {
+                return Err(JobError::Failed(format!(
+                    "Cannot preserve animation loop count {} for {}. Encoding requires a loop count between 0 and 65535.",
+                    probe.loop_count,
+                    job.source.display()
+                )));
+            }
         }
 
         let (auto_w, auto_h) = probe.auto_oriented_dimensions();

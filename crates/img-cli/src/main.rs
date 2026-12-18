@@ -173,7 +173,7 @@ struct OptimizeArgs {
     height: u32,
 
     /// Additional widths in pixels, comma-separated (e.g. 384,868,1200).
-    #[arg(long = "sizes", value_name = "WIDTHS")]
+    #[arg(long = "sizes", value_name = "WIDTHS", allow_hyphen_values = true)]
     sizes: Option<String>,
 
     /// Resize fit mode.

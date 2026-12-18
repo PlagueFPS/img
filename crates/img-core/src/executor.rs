@@ -169,14 +169,6 @@ fn run_single_job(
         }
     }
 
-    if let Err(err) = fs::create_dir_all(&parent) {
-        let error = format!(
-            "Failed to create output directory {}: {err}",
-            parent.display()
-        );
-        return into_outcome(job, JobOutcome::Failed { error }, false);
-    }
-
     let input_bytes = match fs::metadata(&job.source) {
         Ok(meta) => meta.len(),
         Err(err) => {
@@ -198,6 +190,31 @@ fn run_single_job(
     let out_len = output_bytes.len() as u64;
     if config.only_smaller && out_len >= input_bytes {
         return into_outcome(job, JobOutcome::Skipped, false);
+    }
+
+    match canonical_path(&parent) {
+        Ok(real_parent) if real_parent == parent => {}
+        Ok(_) => {
+            let error = format!("Output parent contains a symbolic link: {}", parent.display());
+            return into_outcome(job, JobOutcome::Failed { error }, false);
+        }
+        Err(err) => {
+            return into_outcome(
+                job,
+                JobOutcome::Failed {
+                    error: err.to_string(),
+                },
+                false,
+            );
+        }
+    }
+
+    if let Err(err) = fs::create_dir_all(&parent) {
+        let error = format!(
+            "Failed to create output directory {}: {err}",
+            parent.display()
+        );
+        return into_outcome(job, JobOutcome::Failed { error }, false);
     }
 
     if let Err(err) = write_atomic(&parent, &job.output, &output_bytes, config.overwrite) {

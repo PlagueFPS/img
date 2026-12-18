@@ -12,19 +12,68 @@ use crate::types::{
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GifCodec;
 
-const fn repeat_to_loop_count(repeat: Repeat) -> u16 {
+const GIF_XMP_APP_HEADER: &[u8] = b"\x21\xff\x0bXMP DataXMP";
+
+const fn repeat_to_loop_count(repeat: Repeat) -> u32 {
     match repeat {
         Repeat::Infinite => 0,
-        Repeat::Finite(count) => count,
+        // GIF NETSCAPE2.0 stores repetitions after the first play (0 = play once, N = play N + 1 times).
+        Repeat::Finite(count) => count as u32 + 1,
     }
 }
 
-const fn loop_count_to_repeat(loop_count: u16) -> Repeat {
-    if loop_count == 0 {
-        Repeat::Infinite
-    } else {
-        Repeat::Finite(loop_count)
+fn loop_count_to_repeat(loop_count: u32) -> Result<Repeat, CodecError> {
+    match loop_count {
+        0 => Ok(Repeat::Infinite),
+        1..=65_535 => {
+            let repeats = u16::try_from(loop_count - 1).unwrap_or(u16::MAX);
+            Ok(Repeat::Finite(repeats))
+        }
+        other => Err(CodecError::Encode {
+            format: "gif",
+            message: format!(
+                "Cannot preserve animation loop count {other}. Encoding requires a loop count between 0 and 65535."
+            ),
+        }),
     }
+}
+
+fn extract_gif_xmp_orientation(bytes: &[u8]) -> (bool, u16) {
+    let Some(pos) = bytes
+        .windows(GIF_XMP_APP_HEADER.len())
+        .position(|w| w == GIF_XMP_APP_HEADER)
+    else {
+        return (false, 1);
+    };
+
+    let after = &bytes[pos + GIF_XMP_APP_HEADER.len()..];
+    // GIF XMP packet ends before the magic trailer (0x01, 0xFF, 0xFE, ...).
+    let end = after
+        .windows(3)
+        .position(|w| w == [0x01, 0xFF, 0xFE])
+        .unwrap_or(after.len());
+    let text = String::from_utf8_lossy(&after[..end]);
+
+    let orientation = parse_xmp_orientation(&text).unwrap_or(1);
+    (true, orientation)
+}
+
+fn parse_xmp_orientation(xmp: &str) -> Option<u16> {
+    let patterns = [
+        "tiff:Orientation=\"",
+        "tiff:Orientation='",
+        "<tiff:Orientation>",
+    ];
+    for pat in patterns {
+        if let Some(idx) = xmp.find(pat) {
+            let rest = &xmp[idx + pat.len()..];
+            let digit = rest.trim_start().as_bytes().first().copied()?;
+            if (b'1'..=b'8').contains(&digit) {
+                return Some(u16::from(digit - b'0'));
+            }
+        }
+    }
+    None
 }
 
 const fn effort_to_gif_speed(effort: u8) -> i32 {
@@ -129,13 +178,14 @@ impl FormatCodec for GifCodec {
 
         let frame_count = u32::try_from(frame_delays_ms.len()).unwrap_or(u32::MAX);
         let animated = frame_count > 1;
+        let (has_xmp, orientation) = extract_gif_xmp_orientation(bytes);
 
         Ok(ProbeInfo {
             format: InputFormat::Gif,
             width,
             height,
             has_alpha,
-            orientation: 1,
+            orientation,
             animated,
             frame_count,
             frame_delays_ms: if animated {
@@ -146,7 +196,7 @@ impl FormatCodec for GifCodec {
             loop_count,
             has_exif: false,
             has_icc: false,
-            has_xmp: false,
+            has_xmp,
         })
     }
 
@@ -268,8 +318,9 @@ impl FormatCodec for GifCodec {
                 })?;
 
             if let Some(anim) = image.animation {
+                let repeat = loop_count_to_repeat(anim.loop_count)?;
                 encoder
-                    .set_repeat(loop_count_to_repeat(anim.loop_count))
+                    .set_repeat(repeat)
                     .map_err(|err| CodecError::Encode {
                         format: "gif",
                         message: err.to_string(),
