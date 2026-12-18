@@ -10,7 +10,9 @@ pub enum CodecError {
     )]
     UnsupportedAnimatedWebp,
 
-    #[error("Image dimensions {width}x{height} ({pixels} pixels) exceed maximum allowed {max_pixels} pixels.")]
+    #[error(
+        "Image dimensions {width}x{height} ({pixels} pixels) exceed maximum allowed {max_pixels} pixels."
+    )]
     ImageTooLarge {
         width: u32,
         height: u32,

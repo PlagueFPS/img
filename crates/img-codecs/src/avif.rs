@@ -74,10 +74,7 @@ impl FormatCodec for AvifCodec {
         rgba.copy_from_slice(&raw_rgba);
 
         let src_meta = &decoded.metadata;
-        let orientation = src_meta
-            .exif
-            .as_deref()
-            .map_or(1, parse_exif_orientation);
+        let orientation = src_meta.exif.as_deref().map_or(1, parse_exif_orientation);
         let metadata = ImageMetadata {
             icc: src_meta.icc.clone(),
             exif: src_meta.exif.clone(),

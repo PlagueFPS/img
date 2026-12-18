@@ -138,8 +138,8 @@ impl ImageProcessor for PipelineProcessor {
         config: &OptimizeConfig,
         _input: &InputInfo,
     ) -> Result<Vec<u8>, JobError> {
-        let background = parse_color(&config.background)
-            .map_err(|err| JobError::Failed(err.to_string()))?;
+        let background =
+            parse_color(&config.background).map_err(|err| JobError::Failed(err.to_string()))?;
         let bytes = fs::read(&job.source).map_err(|err| {
             JobError::Failed(format!("Cannot read {}: {err}", job.source.display()))
         })?;
@@ -176,10 +176,9 @@ impl ImageProcessor for PipelineProcessor {
 
         let orientation = decoded.metadata.orientation;
         let (oriented_w, oriented_h, oriented_rgba) =
-            apply_orientation(decoded.width, decoded.height, decoded.rgba, orientation)
-                .map_err(|err| {
-                    JobError::Failed(format!("Cannot orient {}: {err}", job.source.display()))
-                })?;
+            apply_orientation(decoded.width, decoded.height, decoded.rgba, orientation).map_err(
+                |err| JobError::Failed(format!("Cannot orient {}: {err}", job.source.display())),
+            )?;
 
         let mut metadata = decoded.metadata;
         if config.metadata && orientation != 1 {
@@ -199,7 +198,9 @@ impl ImageProcessor for PipelineProcessor {
             plan,
             background,
         )
-        .map_err(|err| JobError::Failed(format!("Cannot resize {}: {err}", job.source.display())))?;
+        .map_err(|err| {
+            JobError::Failed(format!("Cannot resize {}: {err}", job.source.display()))
+        })?;
 
         if config.flatten || (config.format == OutputFormat::Jpeg && out_alpha) {
             flatten_rgba(&mut out_rgba, background);
@@ -271,14 +272,20 @@ impl PipelineProcessor {
 
         for frame in anim.frames {
             let frame_alpha = has_alpha && rgba_has_transparency(&frame.rgba);
-            let (fw, fh, mut frgba, mut fa) =
-                apply_transform(frame.rgba, frame.width, frame.height, frame_alpha, plan, background)
-                    .map_err(|err| {
-                        JobError::Failed(format!(
-                            "Cannot resize frame of {}: {err}",
-                            job.source.display()
-                        ))
-                    })?;
+            let (fw, fh, mut frgba, mut fa) = apply_transform(
+                frame.rgba,
+                frame.width,
+                frame.height,
+                frame_alpha,
+                plan,
+                background,
+            )
+            .map_err(|err| {
+                JobError::Failed(format!(
+                    "Cannot resize frame of {}: {err}",
+                    job.source.display()
+                ))
+            })?;
 
             if config.flatten {
                 flatten_rgba(&mut frgba, background);

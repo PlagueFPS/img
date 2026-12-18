@@ -26,16 +26,19 @@ fn build_decoder_options(max_pixels: u64) -> DecoderOptions {
 
 impl FormatCodec for JpegCodec {
     fn probe(&self, bytes: &[u8], options: &DecodeOptions) -> Result<ProbeInfo, CodecError> {
-        let mut decoder =
-            JpegDecoder::new_with_options(ZCursor::new(bytes), build_decoder_options(options.max_pixels));
+        let mut decoder = JpegDecoder::new_with_options(
+            ZCursor::new(bytes),
+            build_decoder_options(options.max_pixels),
+        );
         decoder.decode_headers().map_err(|err| CodecError::Decode {
             format: "jpeg",
             message: err.to_string(),
         })?;
-        let (width_usize, height_usize) = decoder.dimensions().ok_or_else(|| CodecError::Decode {
-            format: "jpeg",
-            message: "JPEG headers did not report image dimensions.".to_owned(),
-        })?;
+        let (width_usize, height_usize) =
+            decoder.dimensions().ok_or_else(|| CodecError::Decode {
+                format: "jpeg",
+                message: "JPEG headers did not report image dimensions.".to_owned(),
+            })?;
         let width = u32::try_from(width_usize).map_err(|_| CodecError::Decode {
             format: "jpeg",
             message: format!("JPEG width {width_usize} overflows u32."),
@@ -65,16 +68,19 @@ impl FormatCodec for JpegCodec {
     }
 
     fn decode(&self, bytes: &[u8], options: &DecodeOptions) -> Result<DecodedImage, CodecError> {
-        let mut decoder =
-            JpegDecoder::new_with_options(ZCursor::new(bytes), build_decoder_options(options.max_pixels));
+        let mut decoder = JpegDecoder::new_with_options(
+            ZCursor::new(bytes),
+            build_decoder_options(options.max_pixels),
+        );
         decoder.decode_headers().map_err(|err| CodecError::Decode {
             format: "jpeg",
             message: err.to_string(),
         })?;
-        let (width_usize, height_usize) = decoder.dimensions().ok_or_else(|| CodecError::Decode {
-            format: "jpeg",
-            message: "JPEG headers did not report image dimensions.".to_owned(),
-        })?;
+        let (width_usize, height_usize) =
+            decoder.dimensions().ok_or_else(|| CodecError::Decode {
+                format: "jpeg",
+                message: "JPEG headers did not report image dimensions.".to_owned(),
+            })?;
         let width = u32::try_from(width_usize).map_err(|_| CodecError::Decode {
             format: "jpeg",
             message: format!("JPEG width {width_usize} overflows u32."),

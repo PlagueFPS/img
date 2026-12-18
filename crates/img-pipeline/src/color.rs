@@ -13,10 +13,7 @@ pub fn parse_color(input: &str) -> Result<[u8; 4], CoreError> {
     if let Some(rgba) = parse_named(&lower) {
         return Ok(rgba);
     }
-    if let Some(inner) = lower
-        .strip_prefix("rgb(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
+    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
         return parse_rgb_fn(inner, false, input);
     }
     if let Some(inner) = lower

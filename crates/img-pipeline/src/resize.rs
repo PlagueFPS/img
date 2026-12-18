@@ -101,11 +101,24 @@ pub fn compute_transform_plan(
         }
         FitMode::Outside => {
             let scale = cap(sx.max(sy));
-            resize_or_keep(src_w, src_h, scale_dim(src_w, scale), scale_dim(src_h, scale))
+            resize_or_keep(
+                src_w,
+                src_h,
+                scale_dim(src_w, scale),
+                scale_dim(src_h, scale),
+            )
         }
         FitMode::Fill => {
-            let out_w = if config.upscale { target_w } else { target_w.min(src_w) };
-            let out_h = if config.upscale { target_h } else { target_h.min(src_h) };
+            let out_w = if config.upscale {
+                target_w
+            } else {
+                target_w.min(src_w)
+            };
+            let out_h = if config.upscale {
+                target_h
+            } else {
+                target_h.min(src_h)
+            };
             resize_or_keep(src_w, src_h, out_w, out_h)
         }
         FitMode::Cover => {
@@ -218,10 +231,12 @@ pub fn resize_rgba_simd(
         let mul_div = MulDiv::default();
         let mut premul_src = try_alloc_rgba(src_w, src_h, MAX_INPUT_PIXELS)?;
         premul_src.copy_from_slice(src);
-        let mut src_image = Image::from_vec_u8(src_w, src_h, premul_src, PixelType::U8x4)
-            .map_err(|err| CodecError::Encode {
-                format: "resize",
-                message: err.to_string(),
+        let mut src_image =
+            Image::from_vec_u8(src_w, src_h, premul_src, PixelType::U8x4).map_err(|err| {
+                CodecError::Encode {
+                    format: "resize",
+                    message: err.to_string(),
+                }
             })?;
         mul_div
             .multiply_alpha_inplace(&mut src_image)
@@ -403,13 +418,9 @@ pub fn apply_transform(
                     crop_height,
                     position,
                 ),
-                other => compass_offset(
-                    scaled_width,
-                    scaled_height,
-                    crop_width,
-                    crop_height,
-                    other,
-                ),
+                other => {
+                    compass_offset(scaled_width, scaled_height, crop_width, crop_height, other)
+                }
             };
             let cropped = crop_rgba(&scaled, scaled_width, cx, cy, crop_width, crop_height)?;
             Ok((crop_width, crop_height, cropped, has_alpha))

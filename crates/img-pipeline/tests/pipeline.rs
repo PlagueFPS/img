@@ -24,7 +24,14 @@ fn solid_rgba(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
     buf
 }
 
-fn write_png(dir: &Path, name: &str, width: u32, height: u32, rgba: &[u8], meta: &ImageMetadata) -> PathBuf {
+fn write_png(
+    dir: &Path,
+    name: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    meta: &ImageMetadata,
+) -> PathBuf {
     let registry = CodecRegistry::new();
     let bytes = registry
         .encode(
@@ -80,7 +87,14 @@ fn fit_modes_produce_expected_dimensions_and_padding() {
     let dir = TempDir::new().unwrap();
     // 200x100 opaque blue image.
     let rgba = solid_rgba(200, 100, [0, 0, 255, 255]);
-    let src = write_png(dir.path(), "src.png", 200, 100, &rgba, &ImageMetadata::default());
+    let src = write_png(
+        dir.path(),
+        "src.png",
+        200,
+        100,
+        &rgba,
+        &ImageMetadata::default(),
+    );
     let processor = PipelineProcessor::new();
 
     let cases = [
@@ -139,7 +153,14 @@ fn cover_compass_and_smart_crop_select_expected_regions() {
             }
         }
     }
-    let src = write_png(dir.path(), "crop.png", 200, 100, &rgba, &ImageMetadata::default());
+    let src = write_png(
+        dir.path(),
+        "crop.png",
+        200,
+        100,
+        &rgba,
+        &ImageMetadata::default(),
+    );
     let processor = PipelineProcessor::new();
 
     let run_crop = |position: Position| -> Vec<u8> {
@@ -193,7 +214,14 @@ fn flatten_composites_alpha_onto_background() {
     let dir = TempDir::new().unwrap();
     // Semi-transparent black (50% alpha) over white -> medium gray (~128).
     let rgba = solid_rgba(16, 16, [0, 0, 0, 128]);
-    let src = write_png(dir.path(), "alpha.png", 16, 16, &rgba, &ImageMetadata::default());
+    let src = write_png(
+        dir.path(),
+        "alpha.png",
+        16,
+        16,
+        &rgba,
+        &ImageMetadata::default(),
+    );
     let processor = PipelineProcessor::new();
 
     let mut config = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
@@ -222,7 +250,14 @@ fn flatten_composites_alpha_onto_background() {
 fn oversized_variant_error_without_upscale_and_succeeds_with_upscale() {
     let dir = TempDir::new().unwrap();
     let rgba = solid_rgba(64, 48, [10, 20, 30, 255]);
-    let src = write_png(dir.path(), "small.png", 64, 48, &rgba, &ImageMetadata::default());
+    let src = write_png(
+        dir.path(),
+        "small.png",
+        64,
+        48,
+        &rgba,
+        &ImageMetadata::default(),
+    );
     let processor = PipelineProcessor::new();
 
     let mut config = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));

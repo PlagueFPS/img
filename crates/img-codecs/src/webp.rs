@@ -238,8 +238,7 @@ impl FormatCodec for HighwayWebpCodec {
         check_pixel_limit(info.width, info.height, options.max_pixels)?;
 
         let orientation = if info.has_exif {
-            parse_webp_container(bytes)
-                .map_or(1, |w| extract_webp_metadata(&w).orientation)
+            parse_webp_container(bytes).map_or(1, |w| extract_webp_metadata(&w).orientation)
         } else {
             1
         };

@@ -12,7 +12,11 @@ fn gradient_rgba(width: u32, height: u32, with_alpha: bool) -> Vec<u8> {
             let r = u8::try_from((x * 255) / width.max(1)).unwrap_or(255);
             let g = u8::try_from((y * 255) / height.max(1)).unwrap_or(255);
             let b = u8::try_from(((x + y) * 127) / (width + height).max(1)).unwrap_or(255);
-            let a = if with_alpha && x < width / 2 { 128 } else { 255 };
+            let a = if with_alpha && x < width / 2 {
+                128
+            } else {
+                255
+            };
             buf.extend_from_slice(&[r, g, b, a]);
         }
     }
@@ -407,7 +411,11 @@ fn svg_rasterization_respects_density() {
     assert!(px[0] > 240, "expected red channel near 255, got {}", px[0]);
     assert!(px[1] < 5);
     assert!(px[2] < 5);
-    assert!((120..=135).contains(&px[3]), "expected ~50% alpha, got {}", px[3]);
+    assert!(
+        (120..=135).contains(&px[3]),
+        "expected ~50% alpha, got {}",
+        px[3]
+    );
 }
 
 #[test]
@@ -493,7 +501,10 @@ fn metadata_preservation_and_orientation_normalization_across_formats() {
         assert!(probe.has_icc, "{format} should preserve ICC");
         assert!(probe.has_exif, "{format} should preserve EXIF");
         assert!(probe.has_xmp, "{format} should preserve XMP");
-        assert_eq!(probe.orientation, 6, "{format} should read EXIF orientation 6");
+        assert_eq!(
+            probe.orientation, 6,
+            "{format} should read EXIF orientation 6"
+        );
 
         let stripped = registry
             .encode(

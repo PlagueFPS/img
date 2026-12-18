@@ -39,7 +39,9 @@ impl FormatCodec for PngCodec {
         check_pixel_limit(info.width, info.height, options.max_pixels)?;
         let has_alpha = png_info_has_alpha(info);
         let animated = info.animation_control().is_some_and(|ac| ac.num_frames > 1);
-        let frame_count = info.animation_control().map_or(1, |ac| ac.num_frames.max(1));
+        let frame_count = info
+            .animation_control()
+            .map_or(1, |ac| ac.num_frames.max(1));
         let metadata = extract_png_metadata(bytes);
 
         Ok(ProbeInfo {
@@ -72,10 +74,12 @@ impl FormatCodec for PngCodec {
         };
         check_pixel_limit(width, height, options.max_pixels)?;
 
-        let out_size = reader.output_buffer_size().ok_or_else(|| CodecError::Decode {
-            format: "png",
-            message: "PNG output buffer size overflow.".to_owned(),
-        })?;
+        let out_size = reader
+            .output_buffer_size()
+            .ok_or_else(|| CodecError::Decode {
+                format: "png",
+                message: "PNG output buffer size overflow.".to_owned(),
+            })?;
         let mut raw = try_alloc_bytes(out_size)?;
         let output_info = reader
             .next_frame(&mut raw)

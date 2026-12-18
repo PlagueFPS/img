@@ -188,8 +188,7 @@ pub fn default_concurrency(available_cpus: usize) -> usize {
 }
 
 pub fn system_default_concurrency() -> usize {
-    let cpus = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get);
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     default_concurrency(cpus)
 }
 
@@ -344,13 +343,8 @@ pub struct InputInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum RelocationStatus {
-    Moved {
-        destination: PathBuf,
-    },
-    Failed {
-        destination: PathBuf,
-        error: String,
-    },
+    Moved { destination: PathBuf },
+    Failed { destination: PathBuf, error: String },
 }
 
 impl RelocationStatus {

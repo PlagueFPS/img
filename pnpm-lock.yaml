@@ -165,20 +165,13 @@ settings:
 importers:
 
   .:
-    dependencies:
-      '@effect/platform-node':
-        specifier: ^4.1.2
-        version: 4.1.2(effect@4.1.2)(redis@6.3.1)
-      effect:
-        specifier: ^4.1.2
-        version: 4.1.2
-      sharp:
-        specifier: ^0.35.5
-        version: 0.35.5(@types/node@26.6.6)
     devDependencies:
       '@changesets/cli':
         specifier: ^3.0.3
         version: 3.0.3
+      '@effect/platform-node':
+        specifier: ^4.1.2
+        version: 4.1.2(effect@4.1.2)(redis@6.3.1)
       '@effect/tsgo':
         specifier: 0.64.1
         version: 0.64.1
@@ -188,6 +181,12 @@ importers:
       '@types/node':
         specifier: ^26.6.5
         version: 26.6.6
+      effect:
+        specifier: ^4.1.2
+        version: 4.1.2
+      sharp:
+        specifier: ^0.35.5
+        version: 0.35.5(@types/node@26.6.6)
       typescript:
         specifier: ^7.0.2
         version: 7.0.2

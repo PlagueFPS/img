@@ -41,7 +41,9 @@ impl ImageProcessor for MockProcessor {
                 )));
             }
             if self.fail_for_width == Some(width) {
-                return Err(JobError::Failed(format!("forced failure for width {width}")));
+                return Err(JobError::Failed(format!(
+                    "forced failure for width {width}"
+                )));
             }
         }
         Ok(InputInfo {
@@ -256,7 +258,10 @@ fn executor_atomic_write_overwrite_and_skip() {
     let jobs = plan(&cfg).unwrap();
     let results = execute(&cfg, jobs, &processor);
     assert_eq!(results.len(), 1);
-    assert!(matches!(results[0].outcome, JobOutcome::Optimized { bytes: 5, .. }));
+    assert!(matches!(
+        results[0].outcome,
+        JobOutcome::Optimized { bytes: 5, .. }
+    ));
     assert_eq!(fs::read(out.join("photo.webp")).unwrap(), b"small");
 
     // Second run without overwrite skips
@@ -273,7 +278,10 @@ fn executor_atomic_write_overwrite_and_skip() {
     };
     let jobs = plan(&cfg_overwrite).unwrap();
     let results = execute(&cfg_overwrite, jobs, &processor2);
-    assert!(matches!(results[0].outcome, JobOutcome::Optimized { bytes: 7, .. }));
+    assert!(matches!(
+        results[0].outcome,
+        JobOutcome::Optimized { bytes: 7, .. }
+    ));
     assert_eq!(fs::read(out.join("photo.webp")).unwrap(), b"updated");
 }
 
@@ -348,7 +356,10 @@ fn executor_move_archival_and_oversized_variant_semantics() {
 
     // Source MUST still have been moved, and ALL 3 results carry RelocationStatus::Moved
     assert!(!src.exists());
-    assert_eq!(fs::read(arch.join("photo.jpg")).unwrap(), b"original-payload-bytes");
+    assert_eq!(
+        fs::read(arch.join("photo.jpg")).unwrap(),
+        b"original-payload-bytes"
+    );
     for r in &results {
         assert!(matches!(r.relocation, Some(RelocationStatus::Moved { .. })));
     }

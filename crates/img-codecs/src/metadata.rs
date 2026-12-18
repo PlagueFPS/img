@@ -98,9 +98,11 @@ pub fn extract_jpeg_metadata(bytes: &[u8]) -> ImageMetadata {
 
     let icc = jpeg.icc_profile().map(|b| b.to_vec());
     let exif = jpeg.exif().map(|b| b.to_vec());
-    let xmp = jpeg
-        .segments_by_marker(markers::APP1)
-        .find_map(|seg| seg.contents().strip_prefix(JPEG_XMP_PREFIX).map(<[u8]>::to_vec));
+    let xmp = jpeg.segments_by_marker(markers::APP1).find_map(|seg| {
+        seg.contents()
+            .strip_prefix(JPEG_XMP_PREFIX)
+            .map(<[u8]>::to_vec)
+    });
     let orientation = exif.as_deref().map_or(1, parse_exif_orientation);
 
     ImageMetadata {
@@ -213,10 +215,12 @@ pub fn inject_png_metadata(encoded: Vec<u8>, meta: &ImageMetadata) -> Vec<u8> {
 pub fn extract_webp_metadata(webp: &WebP) -> ImageMetadata {
     let icc = webp.icc_profile().map(|b| b.to_vec());
     let exif = webp.exif().map(|b| b.to_vec());
-    let xmp = webp.chunk_by_id(CHUNK_XMP).and_then(|chunk| match chunk.content() {
-        RiffContent::Data(data) => Some(data.to_vec()),
-        RiffContent::List { .. } => None,
-    });
+    let xmp = webp
+        .chunk_by_id(CHUNK_XMP)
+        .and_then(|chunk| match chunk.content() {
+            RiffContent::Data(data) => Some(data.to_vec()),
+            RiffContent::List { .. } => None,
+        });
     let orientation = exif.as_deref().map_or(1, parse_exif_orientation);
 
     ImageMetadata {

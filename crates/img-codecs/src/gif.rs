@@ -1,6 +1,9 @@
 use std::io::Cursor;
 
-use gif::{ColorOutput, DecodeOptions as GifDecodeOptions, DisposalMethod, Encoder, Frame as GifFrame, Repeat};
+use gif::{
+    ColorOutput, DecodeOptions as GifDecodeOptions, DisposalMethod, Encoder, Frame as GifFrame,
+    Repeat,
+};
 
 use crate::error::CodecError;
 use crate::registry::FormatCodec;
@@ -159,10 +162,13 @@ impl FormatCodec for GifCodec {
 
         let mut frame_delays_ms = Vec::new();
         let mut has_alpha = false;
-        while let Some(frame) = decoder.read_next_frame().map_err(|err| CodecError::Decode {
-            format: "gif",
-            message: err.to_string(),
-        })? {
+        while let Some(frame) = decoder
+            .read_next_frame()
+            .map_err(|err| CodecError::Decode {
+                format: "gif",
+                message: err.to_string(),
+            })?
+        {
             if frame.transparent.is_some() {
                 has_alpha = true;
             }
@@ -223,10 +229,13 @@ impl FormatCodec for GifCodec {
         let cw = width as usize;
         let ch = height as usize;
 
-        while let Some(frame) = decoder.read_next_frame().map_err(|err| CodecError::Decode {
-            format: "gif",
-            message: err.to_string(),
-        })? {
+        while let Some(frame) = decoder
+            .read_next_frame()
+            .map_err(|err| CodecError::Decode {
+                format: "gif",
+                message: err.to_string(),
+            })?
+        {
             let prev_canvas = if frame.dispose == DisposalMethod::Previous {
                 Some(canvas.clone())
             } else {

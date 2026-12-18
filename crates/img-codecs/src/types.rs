@@ -108,7 +108,9 @@ fn is_svg_content(bytes: &[u8], path: Option<&Path>) -> bool {
     if trimmed.starts_with("<svg") {
         return true;
     }
-    if (trimmed.starts_with("<?xml") || trimmed.starts_with("<!--") || trimmed.starts_with("<!DOCTYPE"))
+    if (trimmed.starts_with("<?xml")
+        || trimmed.starts_with("<!--")
+        || trimmed.starts_with("<!DOCTYPE"))
         && (prefix.contains("<svg") || has_svg_ext)
     {
         return true;

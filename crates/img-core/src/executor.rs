@@ -155,7 +155,10 @@ fn run_single_job(
     match canonical_path(&parent) {
         Ok(real_parent) if real_parent == parent => {}
         Ok(_) => {
-            let error = format!("Output parent contains a symbolic link: {}", parent.display());
+            let error = format!(
+                "Output parent contains a symbolic link: {}",
+                parent.display()
+            );
             return into_outcome(job, JobOutcome::Failed { error }, false);
         }
         Err(err) => {
@@ -195,7 +198,10 @@ fn run_single_job(
     match canonical_path(&parent) {
         Ok(real_parent) if real_parent == parent => {}
         Ok(_) => {
-            let error = format!("Output parent contains a symbolic link: {}", parent.display());
+            let error = format!(
+                "Output parent contains a symbolic link: {}",
+                parent.display()
+            );
             return into_outcome(job, JobOutcome::Failed { error }, false);
         }
         Err(err) => {
@@ -257,10 +263,7 @@ fn relocate_source(source: &Path, archive: &Path) -> RelocationStatus {
     };
 
     let Some(parent) = archive.parent() else {
-        return fail(format!(
-            "Archive path has no parent: {}",
-            archive.display()
-        ));
+        return fail(format!("Archive path has no parent: {}", archive.display()));
     };
 
     match canonical_path(parent) {

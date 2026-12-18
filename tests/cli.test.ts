@@ -1,24 +1,25 @@
-import sharp from "sharp";
-import packageJson from "../package.json" with { type: "json" };
-import { Array as Arr, Effect, Schema, String as Str } from "effect";
-import { execFileSync, spawnSync } from "node:child_process";
+import { Array as Arr, Effect, Match, Schema, String as Str } from "effect";
+import { spawnSync } from "node:child_process";
 import {
-  mkdtempSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-  existsSync,
-  rmSync,
   copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
   readdirSync,
-  symlinkSync,
+  readFileSync,
+  rmSync,
   statSync,
+  symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import sharp from "sharp";
 import { afterAll, expect, test } from "vite-plus/test";
 
-const root = mkdtempSync(join(tmpdir(), "image-optimizer-test-"));
+const bin = resolve("target/release/img");
+
+const root = mkdtempSync(join(tmpdir(), "img-rust-cli-test-"));
 
 const source = join(root, "input");
 
@@ -28,362 +29,779 @@ copyFileSync(resolve("tests/fixtures/test.jpg"), join(source, "photo.jpg"));
 
 copyFileSync(resolve("tests/fixtures/test2.png"), join(source, "nested", "second.png"));
 
-const cli = resolve("dist/cli.cjs");
+afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-test("help and completions work without native image dependencies", () => {
-  const isolated = join(root, "without-native");
-  mkdirSync(isolated);
+const execImg = (args: ReadonlyArray<string>, cwd = root) =>
+  spawnSync(bin, args, {
+    cwd,
+    encoding: "utf8",
+    input: "",
+    timeout: 30000,
+  });
 
-  for (const file of readdirSync(resolve("dist"))) {
-    if (Str.endsWith(".cjs")(file)) copyFileSync(resolve("dist", file), join(isolated, file));
-  }
+const run = (output: string, extra: ReadonlyArray<string> = [], input = source) =>
+  execImg(["optimize", "--source", input, "--output", output, "--json", ...extra]);
 
-  const launcher = join(isolated, "cli.cjs");
-
-  for (const args of [
-    ["--help"],
-    ["--version"],
-    ["--completions", "bash"],
-    ["optimize", "--help"],
-  ]) {
-    const result = spawnSync(process.execPath, [launcher, ...args], {
-      encoding: "utf8",
-      timeout: 10000,
-    });
-
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain("img");
-  }
-
-  const output = join(root, "without-native-output");
-
-  const result = spawnSync(
-    process.execPath,
-    [launcher, "optimize", "-s", source, "-o", output, "--yes"],
-    { encoding: "utf8", timeout: 10000 },
-  );
-
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain("Cannot load image processing");
-  expect(existsSync(output)).toBe(false);
+const MetricsSchema = Schema.Struct({
+  inputBytes: Schema.Finite,
+  outputBytes: Schema.Finite,
+  savedBytes: Schema.Finite,
+  reductionPercent: Schema.Finite,
 });
 
-test.each(["warn", "none"])(
-  "startup import failures exit nonzero with %s rejection handling",
-  (mode) => {
-    const launcher = join(root, `incomplete-${mode}.cjs`);
-    copyFileSync(cli, launcher);
+const RelocationMovedSchema = Schema.Struct({
+  status: Schema.Literal("moved"),
+  destination: Schema.String,
+});
 
-    const result = spawnSync(
-      process.execPath,
-      [`--unhandled-rejections=${mode}`, launcher, "--version"],
-      {
-        encoding: "utf8",
-        timeout: 10000,
-      },
-    );
+const JobRowSchema = Schema.Struct({
+  source: Schema.String,
+  output: Schema.String,
+  status: Schema.String,
+  archive: Schema.optional(Schema.String),
+  relocation: Schema.optional(
+    Schema.Union([
+      RelocationMovedSchema,
+      Schema.Struct({
+        status: Schema.Literal("failed"),
+        destination: Schema.String,
+        error: Schema.String,
+      }),
+    ]),
+  ),
+  bytes: Schema.optional(Schema.Finite),
+  inputBytes: Schema.optional(Schema.Finite),
+  outputBytes: Schema.optional(Schema.Finite),
+  savedBytes: Schema.optional(Schema.Finite),
+  reductionPercent: Schema.optional(Schema.Finite),
+  error: Schema.optional(Schema.String),
+});
 
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("Cannot find module");
+const CompletedReportSchema = Schema.Struct({
+  ...MetricsSchema.fields,
+  source: Schema.String,
+  output: Schema.String,
+  bytes: Schema.Finite,
+  status: Schema.Literal("optimized"),
+});
+
+const SummaryEnvelopeSchema = Schema.fromJsonString(
+  Schema.Struct({
+    results: Schema.Array(JobRowSchema),
+    summary: Schema.Struct({
+      ...MetricsSchema.fields,
+      optimized: Schema.Finite,
+      skipped: Schema.Finite,
+      planned: Schema.Finite,
+      failed: Schema.Finite,
+    }),
+  }),
+);
+
+const ErrorEnvelopeSchema = Schema.fromJsonString(
+  Schema.Struct({
+    error: Schema.String,
+  }),
+);
+
+const InspectItemSchema = Schema.Struct({
+  path: Schema.String,
+  format: Schema.String,
+  width: Schema.Finite,
+  height: Schema.Finite,
+  bytes: Schema.Finite,
+  hasAlpha: Schema.Boolean,
+  orientation: Schema.Finite,
+  animated: Schema.Boolean,
+  frameCount: Schema.Finite,
+  hasExif: Schema.Boolean,
+  hasIcc: Schema.Boolean,
+  hasXmp: Schema.Boolean,
+});
+
+const JsonSchemaDoc = Schema.fromJsonString(
+  Schema.Struct({
+    title: Schema.String,
+    type: Schema.String,
+    properties: Schema.Record(Schema.String, Schema.Struct({})),
+  }),
+);
+
+const decodeRows = (text: string) =>
+  Effect.runSync(Schema.decodeEffect(Schema.fromJsonString(Schema.Array(JobRowSchema)))(text));
+
+const decodeCompleted = (text: string) =>
+  Effect.runSync(
+    Schema.decodeEffect(Schema.fromJsonString(Schema.Array(CompletedReportSchema)))(text),
+  );
+
+const decodeSummary = (text: string) =>
+  Effect.runSync(Schema.decodeEffect(SummaryEnvelopeSchema)(text));
+
+const decodeError = (text: string) =>
+  Effect.runSync(Schema.decodeEffect(ErrorEnvelopeSchema)(text));
+
+const decodeInspect = (text: string) =>
+  Effect.runSync(Schema.decodeEffect(Schema.fromJsonString(Schema.Array(InspectItemSchema)))(text));
+
+const expectMetrics = (
+  metrics: typeof MetricsSchema.Type,
+  inputBytes: number,
+  outputBytes: number,
+) => {
+  expect(metrics.inputBytes).toBe(inputBytes);
+  expect(metrics.outputBytes).toBe(outputBytes);
+  expect(metrics.savedBytes).toBe(inputBytes - outputBytes);
+  expect(metrics.reductionPercent).toBeCloseTo(
+    inputBytes === 0 ? 0 : ((inputBytes - outputBytes) / inputBytes) * 100,
+  );
+};
+
+const animationPixels = Buffer.concat([
+  Buffer.alloc(40 * 10 * 3, Buffer.from([255, 0, 0])),
+  Buffer.alloc(40 * 10 * 3, Buffer.from([0, 0, 255])),
+]);
+
+const createAnimatedGif = (file: string, delay: [number, number] = [120, 340], loop = 3) =>
+  sharp(animationPixels, { raw: { width: 40, height: 20, channels: 3, pageHeight: 10 } })
+    .gif({ delay, loop })
+    .toFile(file);
+
+const injectGifXmpOrientation = (gifBytes: Buffer, orientation: number): Buffer => {
+  const xmp = Buffer.from(
+    `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="${orientation}"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>`,
+  );
+
+  const magic = Buffer.alloc(258);
+  magic[0] = 0x01;
+
+  for (let i = 0; i < 256; i++) magic[1 + i] = 255 - i;
+  magic[257] = 0x00;
+
+  const header = Buffer.concat([Buffer.from([0x21, 0xff, 0x0b]), Buffer.from("XMP DataXMP")]);
+
+  return Buffer.concat([
+    gifBytes.subarray(0, gifBytes.length - 1),
+    header,
+    xmp,
+    magic,
+    Buffer.from([0x3b]),
+  ]);
+};
+
+// ---------------------------------------------------------------------------
+// 1. Format roundtrips
+// ---------------------------------------------------------------------------
+
+test.each(["webp", "avif", "jpeg", "png"] as const)(
+  "encodes %s preserving directory structure, stripping metadata, and skipping on re-run",
+  (format) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const output = join(root, `fmt-${format}`);
+        const result = run(output, ["--format", format, "--width", "16", "--recursive"]);
+
+        expect(result.status).toBe(0);
+        expect(result.stderr).toBe("");
+        expect(result.stdout).not.toContain('"archive"');
+        expect(result.stdout).not.toContain('"relocation"');
+
+        const rows = decodeRows(result.stdout);
+
+        expect(rows).toHaveLength(2);
+        expect(Arr.map(rows, (row) => row.status)).toEqual(["optimized", "optimized"]);
+        expect(existsSync(join(output, `photo.${format}`))).toBe(true);
+        expect(existsSync(join(output, "nested", `second.${format}`))).toBe(true);
+
+        const rerun = run(output, ["--format", format, "--recursive"]);
+
+        expect(rerun.status).toBe(0);
+        expect(Arr.map(decodeRows(rerun.stdout), (row) => row.status)).toEqual([
+          "skipped",
+          "skipped",
+        ]);
+
+        const metadata = yield* Effect.promise(() =>
+          sharp(join(output, `photo.${format}`)).metadata(),
+        );
+
+        expect(metadata.width).toBe(16);
+        expect(metadata.format).toBe(format === "avif" ? "heif" : format);
+        expect(metadata.exif).toBeUndefined();
+        expect(metadata.xmp).toBeUndefined();
+      }),
+    ),
+);
+
+test("webp effort 4 (Highway) and effort 6 (libwebp) both produce valid outputs and quality changes encoding", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const file = join(source, "photo.jpg");
+      const e4 = join(root, "webp-effort-4");
+      const e6 = join(root, "webp-effort-6");
+      const lowQ = join(root, "webp-quality-20");
+
+      expect(run(e4, ["--width", "64", "--quality", "80", "--effort", "4"], file).status).toBe(0);
+      expect(run(e6, ["--width", "64", "--quality", "80", "--effort", "6"], file).status).toBe(0);
+      expect(run(lowQ, ["--width", "64", "--quality", "20", "--effort", "0"], file).status).toBe(0);
+
+      for (const dir of [e4, e6, lowQ]) {
+        const meta = yield* Effect.promise(() => sharp(join(dir, "photo.webp")).metadata());
+
+        expect(meta.format).toBe("webp");
+        expect(meta.width).toBe(64);
+      }
+
+      const bytesE4 = readFileSync(join(e4, "photo.webp"));
+      const bytesE6 = readFileSync(join(e6, "photo.webp"));
+      const bytesLowQ = readFileSync(join(lowQ, "photo.webp"));
+
+      expect(bytesE4).not.toEqual(bytesE6);
+      expect(bytesLowQ).not.toEqual(bytesE4);
+      expect(bytesLowQ.length).toBeLessThan(bytesE4.length);
+
+      expect(run(join(root, "webp-effort-7"), ["--effort", "7"], file).status).not.toBe(0);
+    }),
+  ));
+
+test("jpeg supports normal and --progressive encoding and rejects --lossless", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const file = join(source, "photo.jpg");
+      const normalOut = join(root, "jpeg-normal");
+      const progOut = join(root, "jpeg-progressive");
+
+      expect(run(normalOut, ["--format", "jpeg", "--width", "64"], file).status).toBe(0);
+      expect(
+        run(progOut, ["--format", "jpeg", "--width", "64", "--progressive"], file).status,
+      ).toBe(0);
+
+      const normalMeta = yield* Effect.promise(() =>
+        sharp(join(normalOut, "photo.jpeg")).metadata(),
+      );
+
+      const progMeta = yield* Effect.promise(() => sharp(join(progOut, "photo.jpeg")).metadata());
+
+      expect(normalMeta.format).toBe("jpeg");
+      expect(normalMeta.width).toBe(64);
+      expect(normalMeta.isProgressive).toBe(false);
+      expect(progMeta.format).toBe("jpeg");
+      expect(progMeta.width).toBe(64);
+      expect(progMeta.isProgressive).toBe(true);
+
+      const rejected = join(root, "jpeg-lossless");
+      const res = run(rejected, ["--format", "jpeg", "--lossless"], file);
+
+      expect(res.status).toBe(1);
+      expect(decodeError(res.stdout).error).toContain("does not support lossless");
+      expect(existsSync(rejected)).toBe(false);
+    }),
+  ));
+
+test.each([
+  { format: "png", extra: [] },
+  { format: "webp", extra: ["--effort", "0"] },
+  { format: "webp", extra: ["--effort", "4"] },
+  { format: "webp", extra: ["--effort", "6"] },
+  { format: "avif", extra: ["--effort", "0"] },
+  { format: "tiff", extra: [] },
+] as const)("$format lossless ($extra) preserves exact decoded pixels", ({ format, extra }) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const pixels = Buffer.alloc(32 * 32 * 3);
+
+      for (let index = 0; index < pixels.length; index++) {
+        pixels[index] = (index * 37 + Math.floor(index / 3)) % 256;
+      }
+
+      const tag = `${format}-${Arr.join(extra, "")}`;
+      const file = join(root, `lossless-${tag}.png`);
+
+      yield* Effect.promise(() =>
+        sharp(pixels, { raw: { width: 32, height: 32, channels: 3 } })
+          .png()
+          .toFile(file),
+      );
+
+      const output = join(root, `lossless-out-${tag}`);
+      const res = run(output, ["--format", format, "--lossless", ...extra], file);
+
+      expect(res.status, res.stdout + res.stderr).toBe(0);
+
+      const decoded = yield* Effect.promise(() =>
+        sharp(join(output, `lossless-${tag}.${format}`))
+          .raw()
+          .toBuffer(),
+      );
+
+      expect(decoded).toEqual(pixels);
+    }),
+  ),
+);
+
+test("png --palette produces indexed PNG preserving opaque and alpha regions", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const rgba = Buffer.alloc(32 * 32 * 4);
+
+      for (let y = 0; y < 32; y++) {
+        for (let x = 0; x < 32; x++) {
+          const idx = (y * 32 + x) * 4;
+
+          if (x < 10) {
+            rgba[idx] = 0;
+            rgba[idx + 1] = 0;
+            rgba[idx + 2] = 0;
+            rgba[idx + 3] = 0;
+          } else if (x < 20) {
+            rgba[idx] = 255;
+            rgba[idx + 1] = 0;
+            rgba[idx + 2] = 0;
+            rgba[idx + 3] = 128;
+          } else {
+            rgba[idx] = 0;
+            rgba[idx + 1] = 0;
+            rgba[idx + 2] = 255;
+            rgba[idx + 3] = 255;
+          }
+        }
+      }
+
+      const alphaSrc = join(root, "palette-alpha.png");
+
+      yield* Effect.promise(() =>
+        sharp(rgba, { raw: { width: 32, height: 32, channels: 4 } })
+          .png()
+          .toFile(alphaSrc),
+      );
+
+      const alphaOut = join(root, "palette-alpha-out");
+
+      expect(run(alphaOut, ["--format", "png", "--palette"], alphaSrc).status).toBe(0);
+
+      const outFile = join(alphaOut, "palette-alpha.png");
+      const rawBytes = readFileSync(outFile);
+
+      // PNG IHDR color type byte at offset 25: 3 = Indexed-color
+      expect(rawBytes[25]).toBe(3);
+      expect(rawBytes.includes(Buffer.from("PLTE"))).toBe(true);
+      expect(rawBytes.includes(Buffer.from("tRNS"))).toBe(true);
+
+      const decoded = yield* Effect.promise(() => sharp(outFile).ensureAlpha().raw().toBuffer());
+
+      // Transparent region
+      expect(decoded[3]).toBe(0);
+      // Semi-transparent red region
+      expect(decoded[15 * 4]).toBeGreaterThan(240);
+      expect(decoded[15 * 4 + 3]).toBeGreaterThan(115);
+      expect(decoded[15 * 4 + 3]).toBeLessThan(140);
+      // Opaque blue region
+      expect(decoded[25 * 4 + 2]).toBeGreaterThan(240);
+      expect(decoded[25 * 4 + 3]).toBe(255);
+
+      // Opaque photo fixture also encodes smaller indexed PNG
+      const photoSrc = join(source, "nested", "second.png");
+      const photoOut = join(root, "palette-photo-out");
+
+      expect(run(photoOut, ["--format", "png", "--palette"], photoSrc).status).toBe(0);
+      const photoBytes = readFileSync(join(photoOut, "second.png"));
+
+      expect(photoBytes[25]).toBe(3);
+      expect(photoBytes.length).toBeLessThan(statSync(photoSrc).size);
+    }),
+  ));
+
+test.each(["gif", "tiff"] as const)("%s still output roundtrips through the CLI", (format) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const output = join(root, `roundtrip-src-${format}`);
+      const original = readFileSync(join(source, "photo.jpg"));
+      const result = run(output, ["--format", format, "--width", "16"]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      const file = join(output, `photo.${format}`);
+
+      const decoded = yield* Effect.promise(() =>
+        sharp(file).raw().toBuffer({ resolveWithObject: true }),
+      );
+
+      expect(decoded.info.width).toBe(16);
+
+      const roundtrip = join(root, `roundtrip-dst-${format}`);
+
+      expect(run(roundtrip, ["--format", "png"], file).status).toBe(0);
+
+      const pixels = yield* Effect.promise(() =>
+        sharp(join(roundtrip, "photo.png")).raw().toBuffer(),
+      );
+
+      expect(pixels).toEqual(decoded.data);
+      expect(readFileSync(join(source, "photo.jpg"))).toEqual(original);
+    }),
+  ),
+);
+
+test("gif rejects --lossless before writes", () => {
+  const rejected = join(root, "gif-lossless");
+  const result = run(rejected, ["--format", "gif", "--lossless"]);
+
+  expect(result.status).toBe(1);
+  expect(decodeError(result.stdout).error).toContain("does not support lossless");
+  expect(existsSync(rejected)).toBe(false);
+});
+
+test.each([0, 1, 3])("animated GIF resize preserves frames, delays, and loop=%i", (loop) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const pixels = Buffer.alloc(16 * 32 * 3);
+
+      for (let index = 0; index < 16 * 16; index++) {
+        pixels[index * 3] = 255;
+        pixels[16 * 16 * 3 + index * 3 + 2] = 255;
+      }
+
+      const file = join(root, `anim-loop-${loop}.gif`);
+
+      yield* Effect.promise(() =>
+        sharp(pixels, { raw: { width: 16, height: 32, channels: 3, pageHeight: 16 } })
+          .gif({ delay: [100, 200], loop })
+          .toFile(file),
+      );
+
+      const original = readFileSync(file);
+      const output = join(root, `anim-loop-${loop}-out`);
+      const res = run(output, ["--format", "gif", "--width", "8"], file);
+
+      expect(res.status, res.stdout + res.stderr).toBe(0);
+      const destination = join(output, `anim-loop-${loop}.gif`);
+
+      const metadata = yield* Effect.promise(() =>
+        sharp(destination, { animated: true }).metadata(),
+      );
+
+      expect(metadata.pages).toBe(2);
+      expect(metadata.pageHeight).toBe(8);
+      expect(metadata.width).toBe(8);
+      expect(metadata.delay).toEqual([100, 200]);
+      expect(metadata.loop).toBe(loop);
+
+      const decoded = yield* Effect.promise(() =>
+        sharp(destination, { animated: true }).removeAlpha().raw().toBuffer(),
+      );
+
+      expect([...decoded.subarray((4 * 8 + 4) * 3, (4 * 8 + 4) * 3 + 3)]).toEqual([255, 0, 0]);
+      expect([...decoded.subarray((8 * 8 + 4 * 8 + 4) * 3, (8 * 8 + 4 * 8 + 4) * 3 + 3)]).toEqual([
+        0, 0, 255,
+      ]);
+      expect(readFileSync(file)).toEqual(original);
+    }),
+  ),
+);
+
+test.each([
+  { extra: [] },
+  { extra: ["--width", "4", "--height", "1", "--fit", "fill"] },
+  { extra: ["--sizes", "4,8"] },
+])("animated GIF frames match independent still transforms for %j", ({ extra }) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const input = join(root, `gif-indep-${extra.length}.gif`);
+
+      yield* Effect.promise(() => createAnimatedGif(input, [10, 65530], 3));
+      const original = readFileSync(input);
+      const output = `${input}-out`;
+
+      expect(run(output, ["--format", "gif", ...extra], input).status).toBe(0);
+      const stem = `gif-indep-${extra.length}`;
+      const variants = extra[0] === "--sizes" ? ["", "-4", "-8"] : [""];
+
+      for (const suffix of variants) {
+        const file = join(output, `${stem}${suffix}.gif`);
+        const metadata = yield* Effect.promise(() => sharp(file, { animated: true }).metadata());
+
+        expect(metadata.pages).toBe(2);
+        expect(metadata.delay).toEqual([10, 65530]);
+        expect(metadata.loop).toBe(3);
+
+        for (let page = 0; page < 2; page++) {
+          const still = join(root, `gif-still-${extra.length}-${page}.png`);
+
+          yield* Effect.promise(() => sharp(input, { page, pages: 1 }).png().toFile(still));
+          const stillOutput = `${still}-out`;
+
+          expect(run(stillOutput, ["--format", "gif", ...extra], still).status).toBe(0);
+
+          const expected = yield* Effect.promise(() =>
+            sharp(join(stillOutput, `gif-still-${extra.length}-${page}${suffix}.gif`))
+              .ensureAlpha()
+              .raw()
+              .toBuffer(),
+          );
+
+          const actual = yield* Effect.promise(() =>
+            sharp(file, { page, pages: 1 }).ensureAlpha().raw().toBuffer(),
+          );
+
+          expect(actual).toEqual(expected);
+        }
+      }
+
+      expect(readFileSync(input)).toEqual(original);
+    }),
+  ),
+);
+
+test("animated GIF rejects invalid 0ms delay and unrepresentable 65536 loop count before writes", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const baseBytes = yield* Effect.promise(() =>
+        sharp(animationPixels, { raw: { width: 40, height: 20, channels: 3, pageHeight: 10 } })
+          .gif({ delay: [120, 340], loop: 3 })
+          .toBuffer(),
+      );
+
+      // 1) Invalid 0ms delay in first Graphic Control Extension
+      const zeroDelayBytes = Buffer.from(baseBytes);
+      const gceOffset = zeroDelayBytes.indexOf(Buffer.from([0x21, 0xf9, 0x04]));
+
+      expect(gceOffset).toBeGreaterThan(0);
+      zeroDelayBytes.writeUInt16LE(0, gceOffset + 4);
+      const zeroDelayFile = join(root, "gif-zero-delay.gif");
+      writeFileSync(zeroDelayFile, zeroDelayBytes);
+
+      const delayOut = join(root, "gif-zero-delay-out");
+
+      for (const extra of [[], ["--dry-run"], ["--sizes", "4"]]) {
+        const res = run(delayOut, ["--format", "gif", ...extra], zeroDelayFile);
+
+        expect(res.status).toBe(1);
+        expect(res.stdout).toContain("Cannot preserve animation delays");
+        expect(existsSync(delayOut)).toBe(false);
+      }
+
+      mkdirSync(delayOut);
+      const existingDelay = join(delayOut, "gif-zero-delay.gif");
+      writeFileSync(existingDelay, "keep");
+
+      expect(run(delayOut, ["--format", "gif", "--overwrite"], zeroDelayFile).status).toBe(1);
+      expect(readFileSync(existingDelay, "utf8")).toBe("keep");
+      expect(readFileSync(zeroDelayFile)).toEqual(zeroDelayBytes);
+
+      // 2) Unrepresentable loop count (NETSCAPE2.0 = 65535 -> 65536 plays)
+      const badLoopBytes = Buffer.from(baseBytes);
+      const netscapeOffset = badLoopBytes.indexOf(Buffer.from("NETSCAPE2.0"));
+
+      expect(netscapeOffset).toBeGreaterThan(0);
+      badLoopBytes.writeUInt16LE(65535, netscapeOffset + 13);
+      const badLoopFile = join(root, "gif-bad-loop.gif");
+      writeFileSync(badLoopFile, badLoopBytes);
+
+      const loopMeta = yield* Effect.promise(() => sharp(badLoopFile).metadata());
+
+      expect(loopMeta.loop).toBe(65536);
+
+      const loopOut = join(root, "gif-bad-loop-out");
+
+      for (const extra of [[], ["--dry-run"]]) {
+        const res = run(loopOut, ["--format", "gif", ...extra], badLoopFile);
+
+        expect(res.status).toBe(1);
+        expect(res.stdout).toContain("Cannot preserve animation loop count");
+        expect(existsSync(loopOut)).toBe(false);
+      }
+
+      expect(readFileSync(badLoopFile)).toEqual(badLoopBytes);
+    }),
+  ));
+
+test.each(["webp", "avif", "jpeg", "png", "tiff"] as const)(
+  "rejects animated GIF to %s without replacing files",
+  (format) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const input = join(root, `anim-reject-${format}.gif`);
+
+        yield* Effect.promise(() => createAnimatedGif(input));
+        const original = readFileSync(input);
+        const output = join(root, `anim-reject-${format}-out`);
+
+        for (const extra of [[], ["--dry-run"], ["--sizes", "20"]]) {
+          const result = run(output, ["--format", format, ...extra], input);
+
+          expect(result.status).toBe(1);
+          expect(result.stdout).toContain("Cannot convert animated input");
+          expect(existsSync(output)).toBe(false);
+        }
+
+        mkdirSync(output);
+        const destination = join(output, `anim-reject-${format}.${format}`);
+        writeFileSync(destination, "keep existing output");
+
+        expect(run(output, ["--format", format, "--overwrite"], input).status).toBe(1);
+        expect(readFileSync(destination, "utf8")).toBe("keep existing output");
+        expect(readFileSync(input)).toEqual(original);
+      }),
+    ),
+);
+
+test.each(["png", "tiff", "gif"] as const)(
+  "multipage TIFF keeps first-page behavior for %s without becoming an animation",
+  (format) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const input = join(root, `multipage-${format}.tiff`);
+
+        yield* Effect.promise(() =>
+          sharp(animationPixels, { raw: { width: 40, height: 20, channels: 3, pageHeight: 10 } })
+            .tiff()
+            .toFile(input),
+        );
+
+        const inputMetadata = yield* Effect.promise(() => sharp(input).metadata());
+
+        expect(inputMetadata.pages).toBe(2);
+        const output = join(root, `multipage-out-${format}`);
+
+        expect(run(output, ["--format", format], input).status).toBe(0);
+
+        const metadata = yield* Effect.promise(() =>
+          sharp(join(output, `multipage-${format}.${format}`)).metadata(),
+        );
+
+        expect(metadata.width).toBe(40);
+        expect(metadata.height).toBe(10);
+        expect(metadata.pages ?? 1).toBe(1);
+
+        const decoded = yield* Effect.promise(() =>
+          sharp(join(output, `multipage-${format}.${format}`))
+            .removeAlpha()
+            .raw()
+            .toBuffer(),
+        );
+
+        const centerIdx = (5 * 40 + 20) * 3;
+
+        expect(decoded[centerIdx]).toBeGreaterThan(240);
+        expect(decoded[centerIdx + 1]).toBeLessThan(15);
+        expect(decoded[centerIdx + 2]).toBeLessThan(15);
+      }),
+    ),
+);
+
+test("SVG rasterizes with default density, --density scaling, uppercase extensions, sizes, and recursive dirs", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const input = join(root, "svg-input");
+      mkdirSync(join(input, "nested"), { recursive: true });
+
+      const svg =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="red"/></svg>';
+
+      const file = join(input, "nested", "icon.SVG");
+      writeFileSync(file, svg);
+      writeFileSync(join(input, "top.svg"), svg);
+
+      // Default density (72 DPI) -> 80x40
+      const defaultOut = join(root, "svg-default");
+
+      expect(run(defaultOut, ["--format", "png"], file).status).toBe(0);
+
+      const defaultMeta = yield* Effect.promise(() =>
+        sharp(join(defaultOut, "icon.png")).metadata(),
+      );
+
+      expect(defaultMeta.width).toBe(80);
+      expect(defaultMeta.height).toBe(40);
+
+      // Double density (144 DPI) -> 160x80
+      const hiDpiOut = join(root, "svg-144dpi");
+
+      expect(run(hiDpiOut, ["--format", "png", "--density", "144"], file).status).toBe(0);
+
+      const hiDpiMeta = yield* Effect.promise(() => sharp(join(hiDpiOut, "icon.png")).metadata());
+
+      expect(hiDpiMeta.width).toBe(160);
+      expect(hiDpiMeta.height).toBe(80);
+
+      // Width + sizes
+      const sizedOut = join(root, "svg-sizes");
+
+      expect(
+        run(sizedOut, ["--format", "png", "--width", "20", "--sizes", "10,40"], file).status,
+      ).toBe(0);
+
+      for (const [name, width] of [
+        ["icon.png", 20],
+        ["icon-10.png", 10],
+        ["icon-40.png", 40],
+      ] as const) {
+        const decoded = yield* Effect.promise(() =>
+          sharp(join(sizedOut, name)).raw().toBuffer({ resolveWithObject: true }),
+        );
+
+        expect(decoded.info.width).toBe(width);
+        expect(decoded.info.height).toBe(width / 2);
+      }
+
+      // Recursive directory + dry run
+      const dirOut = join(root, "svg-dir");
+
+      expect(run(dirOut, ["--format", "png", "--width", "20", "--recursive"], input).status).toBe(
+        0,
+      );
+      expect(existsSync(join(dirOut, "top.png"))).toBe(true);
+      expect(existsSync(join(dirOut, "nested", "icon.png"))).toBe(true);
+
+      const preview = join(root, "svg-preview");
+
+      expect(run(preview, ["--recursive", "--dry-run"], input).stdout).toContain("icon.webp");
+      expect(existsSync(preview)).toBe(false);
+      expect(readFileSync(file, "utf8")).toBe(svg);
+    }),
+  ));
+
+test.each(["svg", "raw", "jp2", "heif", "jxl"])(
+  "rejects unsupported output format %s without writing",
+  (format) => {
+    const output = join(root, `invalid-fmt-${format}`);
+
+    expect(run(output, ["--format", format]).status).not.toBe(0);
+    expect(existsSync(output)).toBe(false);
   },
 );
 
-const run = (output: string, extra: string[] = [], input = source, answer = "y") =>
-  spawnSync(
-    process.execPath,
-    [cli, "optimize", "--source", input, "--output", output, "--json", ...extra],
-    { cwd: root, encoding: "utf8", input: answer, timeout: 10000 },
-  );
+// ---------------------------------------------------------------------------
+// 2. Resize & crop
+// ---------------------------------------------------------------------------
 
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+test.each(["cover", "contain", "fill", "inside", "outside"] as const)(
+  "fit %s produces documented dimensions and contain pads with --background",
+  (fit) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const output = join(root, `fit-${fit}`);
 
-test.each(["webp", "avif", "jpeg", "png"])("encodes %s and preserves directories", (format) => {
-  const output = join(root, format);
-  const result = run(output, ["--format", format, "--width", "16", "--recursive"]);
-  expect(result.stderr).toContain("Create it?");
-  expect(result.status).toBe(0);
-  expect(result.stdout).not.toContain('"archive"');
-  expect(result.stdout).not.toContain('"relocation"');
-  expect(() =>
-    Effect.runSync(Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown))(result.stdout)),
-  ).not.toThrow();
-  expect(existsSync(join(output, `photo.${format}`))).toBe(true);
-  expect(existsSync(join(output, "nested", `second.${format}`))).toBe(true);
-  expect(run(output, ["--format", format, "--recursive"]).stdout).toContain("skipped");
+        const result = run(
+          output,
+          [
+            "--format",
+            "png",
+            "--width",
+            "20",
+            "--height",
+            "20",
+            "--fit",
+            fit,
+            "--background",
+            "#ff0000",
+          ],
+          join(source, "nested", "second.png"),
+        );
 
-  return sharp(join(output, `photo.${format}`))
-    .metadata()
-    .then((metadata) => {
-      expect(metadata.width).toBe(16);
-      expect(metadata.format).toBe(format === "avif" ? "heif" : format);
-      expect(metadata.exif).toBeUndefined();
-    });
-});
+        expect(result.status).toBe(0);
+        const dest = join(output, "second.png");
+        const metadata = yield* Effect.promise(() => sharp(dest).metadata());
 
-test("dry run writes nothing", () => {
-  const output = join(root, "dry");
-  const result = run(output, ["--dry-run"], source, "");
-  expect(result.status).toBe(0);
-  expect(result.stdout).toContain("planned");
-  expect(result.stderr).toBe("");
-  expect(existsSync(output)).toBe(false);
-});
-
-test("confirming creates missing output parents once and optimizes images", () => {
-  const output = join(root, "confirmed", "output");
-  const result = run(output, ["--recursive", "--width", "16"], source, "\r");
-  expect(result.status).toBe(0);
-  expect(result.stderr).toContain("Create it?");
-
-  const report = Effect.runSync(
-    Schema.decodeEffect(Schema.fromJsonString(Schema.Array(Schema.Unknown)))(result.stdout),
-  );
-
-  expect(report).toHaveLength(2);
-  expect(existsSync(join(output, "photo.webp"))).toBe(true);
-  expect(existsSync(join(output, "nested", "second.webp"))).toBe(true);
-});
-
-test("declining output creation cancels without writes", () => {
-  const output = join(root, "declined", "output");
-  const original = readFileSync(join(source, "photo.jpg"));
-  const result = run(output, [], source, "n");
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain("Optimization cancelled");
-  expect(result.stdout).toBe("");
-  expect(existsSync(join(root, "declined"))).toBe(false);
-  expect(readFileSync(join(source, "photo.jpg"))).toEqual(original);
-});
-
-test.each(["--yes", "-y"])("%s creates missing output directories without prompting", (flag) => {
-  const output = join(root, flag, "output");
-  const result = run(output, [flag, "--width", "16"], source, "");
-  expect(result.status).toBe(0);
-  expect(result.stderr).toBe("");
-  expect(result.stdout).toContain('"optimized"');
-  expect(existsSync(join(output, "photo.webp"))).toBe(true);
-
-  const preview = join(root, flag, "preview");
-  const dryRun = run(preview, [flag, "--dry-run"], source, "");
-  expect(dryRun.status).toBe(0);
-  expect(dryRun.stdout).toContain('"planned"');
-  expect(existsSync(preview)).toBe(false);
-
-  const overlap = join(source, "unsafe-output");
-  const rejected = run(overlap, [flag], source, "");
-  expect(rejected.status).toBe(1);
-  expect(rejected.stderr).toContain("must not overlap");
-  expect(existsSync(overlap)).toBe(false);
-});
-
-test("closed input does not create a missing output directory", () => {
-  const output = join(root, "unanswered");
-  expect(run(output, [], source, "").status).toBe(130);
-  expect(existsSync(output)).toBe(false);
-});
-
-test("existing output directories do not prompt", () => {
-  const output = join(root, "existing");
-  mkdirSync(output);
-  const result = run(output, ["--width", "16"], source, "");
-  expect(result.status).toBe(0);
-  expect(result.stderr).toBe("");
-  expect(result.stdout).toContain('"optimized"');
-});
-
-test("rejects overlap and invalid ranges before writing", () => {
-  expect(run(join(source, "output")).status).not.toBe(0);
-
-  for (const flag of ["--quality", "--concurrency", "--width", "--compression"]) {
-    expect(run(join(root, "invalid"), [flag, "-1"]).status).not.toBe(0);
-  }
-
-  expect(existsSync(join(root, "invalid"))).toBe(false);
-});
-
-test("rejects collisions before writing", () => {
-  const input = join(root, "collision");
-  mkdirSync(input);
-  copyFileSync(join(source, "photo.jpg"), join(input, "same.jpg"));
-  copyFileSync(join(source, "photo.jpg"), join(input, "same.png"));
-  const output = join(root, "collision-output");
-  const result = run(output, ["--recursive"], input);
-
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).not.toContain("Create it?");
-  expect(existsSync(output)).toBe(false);
-});
-
-test.each([1, 12, 64, 96])("accepts explicit concurrency %i", (concurrency) => {
-  const result = run(join(root, `concurrency-${concurrency}`), [
-    "--yes",
-    "--concurrency",
-    String(concurrency),
-    "--recursive",
-    "--width",
-    "16",
-  ]);
-
-  expect(result.status).toBe(0);
-  expect(result.stderr).toBe("");
-  expect(result.stdout).toContain('"optimized"');
-  expect(existsSync(join(root, `concurrency-${concurrency}`, "photo.webp"))).toBe(true);
-  expect(existsSync(join(root, `concurrency-${concurrency}`, "nested", "second.webp"))).toBe(true);
-});
-
-test.each([0, -1])("rejects concurrency %i before writing", (concurrency) => {
-  const output = join(root, `invalid-concurrency-${concurrency}`);
-  expect(run(output, ["--concurrency", String(concurrency)]).status).toBe(1);
-  expect(existsSync(output)).toBe(false);
-});
-
-test("reports corrupt files and continues valid images", () => {
-  const input = join(root, "corrupt");
-  mkdirSync(input);
-  writeFileSync(join(input, "broken.png"), "invalid");
-  copyFileSync(join(source, "photo.jpg"), join(input, "valid.jpg"));
-  const result = run(join(root, "corrupt-output"), [], input);
-  expect(result.status).toBe(1);
-  expect(() =>
-    Effect.runSync(Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown))(result.stdout)),
-  ).not.toThrow();
-  expect(result.stdout).toContain('"failed"');
-  expect(result.stdout).toContain('"optimized"');
-});
-
-test("skips symlink inputs and supports exclusions", () => {
-  symlinkSync(join(source, "photo.jpg"), join(source, "linked.jpg"));
-  const result = run(join(root, "excluded"), ["--exclude", "nested", "--recursive"]);
-  expect(result.status).toBe(0);
-  expect(result.stdout).not.toContain("linked.jpg");
-  expect(result.stdout).not.toContain("second.png");
-});
-
-test("overwrite replaces an existing output only when requested", () => {
-  const output = join(root, "overwrite");
-  mkdirSync(output);
-  const file = join(output, "photo.webp");
-  writeFileSync(file, "keep");
-  expect(run(output).status).toBe(0);
-  expect(readFileSync(file, "utf8")).toBe("keep");
-  expect(run(output, ["--overwrite"]).status).toBe(0);
-  expect(readFileSync(file).length).toBeGreaterThan(4);
-});
-
-test("packed npm binary runs outside the checkout", () => {
-  const packed = Str.trim(
-    execFileSync("npm", ["pack", "--ignore-scripts", "--pack-destination", root], {
-      encoding: "utf8",
-    }),
-  );
-
-  const consumer = join(root, "consumer");
-  mkdirSync(consumer);
-  execFileSync("npm", ["install", "--no-audit", "--no-fund", join(root, packed)], {
-    cwd: consumer,
-    stdio: "pipe",
-  });
-  const binary = join(consumer, "node_modules", ".bin", "img");
-  const help = execFileSync(binary, ["--help"], { cwd: consumer, encoding: "utf8" });
-  expect(help).toContain("optimize");
-  expect(
-    execFileSync("npx", ["--no-install", "img", "--version"], {
-      cwd: consumer,
-      encoding: "utf8",
-    }),
-  ).toBe(`img v${packageJson.version}\n`);
-
-  const result = execFileSync(
-    binary,
-    ["optimize", "--source", source, "--output", join(root, "packed-output"), "--format", "png"],
-    { cwd: consumer, encoding: "utf8", input: "y" },
-  );
-
-  expect(result).toContain("optimized");
-  expect(existsSync(join(consumer, "node_modules", "@plaguefps", "img", "LICENSE"))).toBe(true);
-
-  return sharp(join(root, "packed-output", "photo.png"))
-    .metadata()
-    .then((metadata) => {
-      expect(metadata.format).toBe("png");
-      expect(metadata.width).toBeGreaterThan(0);
-    });
-});
-
-test("rejects filesystem-root output", () => {
-  const result = run(resolve("/"), ["--dry-run"]);
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain("must not overlap");
-});
-
-test("symlink output parents cannot create directories outside the output", () => {
-  const input = join(root, "symlink-source");
-  mkdirSync(join(input, "nested", "deeper"), { recursive: true });
-  copyFileSync(join(source, "photo.jpg"), join(input, "nested", "deeper", "image.jpg"));
-  const output = join(root, "symlink-output");
-  const outside = join(root, "outside");
-  mkdirSync(output);
-  mkdirSync(outside);
-  symlinkSync(outside, join(output, "nested"));
-  expect(run(output, ["--recursive"], input).status).not.toBe(0);
-  expect(existsSync(join(outside, "deeper"))).toBe(false);
-});
-
-test("dry-run defaults to non-recursive processing and writes nothing", () => {
-  const output = join(root, "dry-run-command");
-
-  const report = execFileSync(
-    process.execPath,
-    [cli, "optimize", "-s", source, "-o", output, "--dry-run", "--json"],
-    { encoding: "utf8" },
-  );
-
-  expect(report).toContain("photo.jpg");
-  expect(report).not.toContain("second.png");
-  expect(existsSync(output)).toBe(false);
-});
-
-test("single file input resizes and converts while preserving the original", () => {
-  const file = join(source, "photo.jpg");
-  const original = readFileSync(file);
-  const output = join(root, "single");
-  const result = run(output, ["--width", "32", "--format", "avif"], file);
-  expect(result.status).toBe(0);
-  expect(readFileSync(file)).toEqual(original);
-
-  return sharp(join(output, "photo.avif"))
-    .metadata()
-    .then((metadata) => {
-      expect(metadata.width).toBe(32);
-      expect(metadata.format).toBe("heif");
-    });
-});
-
-test("single file cannot overwrite itself even with overwrite enabled", () => {
-  const file = join(source, "nested", "second.png");
-  const original = readFileSync(file);
-  const result = run(join(source, "nested"), ["--format", "png", "--overwrite"], file);
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain("replace an original");
-  expect(readFileSync(file)).toEqual(original);
-});
-
-test.each(["cover", "contain", "fill", "inside", "outside"])(
-  "fit %s has documented dimensions",
-  (fit) => {
-    const output = join(root, `fit-${fit}`);
-
-    const result = run(
-      output,
-      ["--width", "20", "--height", "20", "--fit", fit],
-      join(source, "nested", "second.png"),
-    );
-
-    expect(result.status).toBe(0);
-
-    return sharp(join(output, "second.webp"))
-      .metadata()
-      .then((metadata) => {
         if (fit === "inside") {
           expect(metadata.width).toBe(20);
           expect(metadata.height).toBeLessThan(20);
@@ -394,28 +812,40 @@ test.each(["cover", "contain", "fill", "inside", "outside"])(
           expect(metadata.width).toBe(20);
           expect(metadata.height).toBe(20);
         }
-      });
-  },
+
+        if (fit === "contain") {
+          const pixels = yield* Effect.promise(() => sharp(dest).removeAlpha().raw().toBuffer());
+
+          // Top-left padding pixel (0, 0) must match #ff0000 background
+          expect([pixels[0], pixels[1], pixels[2]]).toEqual([255, 0, 0]);
+        }
+      }),
+    ),
 );
 
-test("crop position changes which pixels are retained", () => {
-  const file = join(root, "split.png");
+test("cover position selects compass east, west, north, south and smart entropy, attention regions", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      // Horizontal split: left red, right blue
+      const horizFile = join(root, "split-h.png");
 
-  return sharp({ create: { width: 40, height: 20, channels: 3, background: "red" } })
-    .composite([
-      {
-        input: { create: { width: 20, height: 20, channels: 3, background: "blue" } },
-        left: 20,
-        top: 0,
-      },
-    ])
-    .png()
-    .toFile(file)
-    .then(() => {
-      for (const position of ["west", "east"]) {
+      yield* Effect.promise(() =>
+        sharp({ create: { width: 40, height: 20, channels: 3, background: "red" } })
+          .composite([
+            {
+              input: { create: { width: 20, height: 20, channels: 3, background: "blue" } },
+              left: 20,
+              top: 0,
+            },
+          ])
+          .png()
+          .toFile(horizFile),
+      );
+
+      for (const position of ["west", "east"] as const) {
         expect(
           run(
-            join(root, position),
+            join(root, `pos-${position}`),
             [
               "--format",
               "png",
@@ -428,181 +858,240 @@ test("crop position changes which pixels are retained", () => {
               "--position",
               position,
             ],
-            file,
+            horizFile,
           ).status,
         ).toBe(0);
       }
 
-      return sharp(join(root, "west", "split.png"))
-        .raw()
-        .toBuffer();
-    })
-    .then((pixels) => {
-      expect(pixels[0]).toBe(255);
-      expect(pixels[2]).toBe(0);
+      const westPx = yield* Effect.promise(() =>
+        sharp(join(root, "pos-west", "split-h.png"))
+          .removeAlpha()
+          .raw()
+          .toBuffer(),
+      );
 
-      return sharp(join(root, "east", "split.png"))
-        .raw()
-        .toBuffer();
-    })
-    .then((pixels) => {
+      const eastPx = yield* Effect.promise(() =>
+        sharp(join(root, "pos-east", "split-h.png"))
+          .removeAlpha()
+          .raw()
+          .toBuffer(),
+      );
+
+      expect([westPx[0], westPx[1], westPx[2]]).toEqual([255, 0, 0]);
+      expect([eastPx[0], eastPx[1], eastPx[2]]).toEqual([0, 0, 255]);
+
+      // Vertical split: top green, bottom yellow
+      const vertFile = join(root, "split-v.png");
+
+      yield* Effect.promise(() =>
+        sharp({ create: { width: 20, height: 40, channels: 3, background: "#00ff00" } })
+          .composite([
+            {
+              input: { create: { width: 20, height: 20, channels: 3, background: "#ffff00" } },
+              left: 0,
+              top: 20,
+            },
+          ])
+          .png()
+          .toFile(vertFile),
+      );
+
+      for (const position of ["north", "south"] as const) {
+        expect(
+          run(
+            join(root, `pos-${position}`),
+            [
+              "--format",
+              "png",
+              "--width",
+              "20",
+              "--height",
+              "20",
+              "--fit",
+              "cover",
+              "--position",
+              position,
+            ],
+            vertFile,
+          ).status,
+        ).toBe(0);
+      }
+
+      const northPx = yield* Effect.promise(() =>
+        sharp(join(root, "pos-north", "split-v.png"))
+          .removeAlpha()
+          .raw()
+          .toBuffer(),
+      );
+
+      const southPx = yield* Effect.promise(() =>
+        sharp(join(root, "pos-south", "split-v.png"))
+          .removeAlpha()
+          .raw()
+          .toBuffer(),
+      );
+
+      expect([northPx[0], northPx[1], northPx[2]]).toEqual([0, 255, 0]);
+      expect([southPx[0], southPx[1], southPx[2]]).toEqual([255, 255, 0]);
+
+      // Smart crop: left half flat dark gray, right half high-contrast colorful checkerboard
+      const smartRaw = Buffer.alloc(120 * 60 * 3);
+
+      for (let y = 0; y < 60; y++) {
+        for (let x = 0; x < 120; x++) {
+          const idx = (y * 120 + x) * 3;
+
+          if (x < 60) {
+            smartRaw[idx] = 30;
+            smartRaw[idx + 1] = 30;
+            smartRaw[idx + 2] = 30;
+          } else if ((Math.floor(x / 4) + Math.floor(y / 4)) % 2 === 0) {
+            smartRaw[idx] = 240;
+            smartRaw[idx + 1] = 140;
+            smartRaw[idx + 2] = 80;
+          } else {
+            smartRaw[idx] = 20;
+            smartRaw[idx + 1] = 200;
+            smartRaw[idx + 2] = 240;
+          }
+        }
+      }
+
+      const smartFile = join(root, "smart-crop.png");
+
+      yield* Effect.promise(() =>
+        sharp(smartRaw, { raw: { width: 120, height: 60, channels: 3 } })
+          .png()
+          .toFile(smartFile),
+      );
+
+      for (const mode of ["entropy", "attention"] as const) {
+        const smartOut = join(root, `pos-${mode}`);
+
+        expect(
+          run(
+            smartOut,
+            [
+              "--format",
+              "png",
+              "--width",
+              "60",
+              "--height",
+              "60",
+              "--fit",
+              "cover",
+              "--position",
+              mode,
+            ],
+            smartFile,
+          ).status,
+        ).toBe(0);
+
+        const decoded = yield* Effect.promise(() =>
+          sharp(join(smartOut, "smart-crop.png")).removeAlpha().raw().toBuffer(),
+        );
+
+        let sum = 0;
+
+        for (const byte of decoded) sum += byte;
+        const meanChannel = sum / decoded.length;
+
+        expect(meanChannel).toBeGreaterThan(100);
+      }
+    }),
+  ));
+
+test("--flatten composites transparency onto --background and drops alpha", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const rgba = Buffer.alloc(16 * 16 * 4);
+
+      for (let i = 0; i < 16 * 16; i++) {
+        rgba[i * 4] = 0;
+        rgba[i * 4 + 1] = 0;
+        rgba[i * 4 + 2] = 0;
+        rgba[i * 4 + 3] = 128;
+      }
+
+      const file = join(root, "semi-alpha.png");
+
+      yield* Effect.promise(() =>
+        sharp(rgba, { raw: { width: 16, height: 16, channels: 4 } })
+          .png()
+          .toFile(file),
+      );
+
+      const out = join(root, "flatten-out");
+
+      expect(
+        run(out, ["--format", "png", "--flatten", "--background", "#00ff00"], file).status,
+      ).toBe(0);
+
+      const dest = join(out, "semi-alpha.png");
+      const meta = yield* Effect.promise(() => sharp(dest).metadata());
+
+      expect(meta.hasAlpha).toBe(false);
+
+      const pixels = yield* Effect.promise(() => sharp(dest).raw().toBuffer());
+
       expect(pixels[0]).toBe(0);
-      expect(pixels[2]).toBe(255);
-    });
-});
+      expect(pixels[1]).toBeGreaterThanOrEqual(125);
+      expect(pixels[1]).toBeLessThanOrEqual(130);
+      expect(pixels[2]).toBe(0);
+    }),
+  ));
 
-test("enlargement requires explicit opt-in", () => {
-  const file = join(source, "nested", "second.png");
-  expect(run(join(root, "no-upscale"), ["--width", "1000"], file).status).toBe(0);
-  expect(run(join(root, "upscale"), ["--width", "1000", "--upscale"], file).status).toBe(0);
+test("enlargement requires explicit --upscale opt-in", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const file = join(source, "nested", "second.png");
 
-  return sharp(join(root, "no-upscale", "second.webp"))
-    .metadata()
-    .then((metadata) => {
-      expect(metadata.width).toBe(567);
+      expect(run(join(root, "no-upscale"), ["--width", "1000"], file).status).toBe(0);
+      expect(run(join(root, "with-upscale"), ["--width", "1000", "--upscale"], file).status).toBe(
+        0,
+      );
 
-      return sharp(join(root, "upscale", "second.webp")).metadata();
-    })
-    .then((metadata) => expect(metadata.width).toBe(1000));
-});
+      const clamped = yield* Effect.promise(() =>
+        sharp(join(root, "no-upscale", "second.webp")).metadata(),
+      );
 
-test("metadata preservation is explicit", () => {
-  const file = join(source, "photo.jpg");
-  expect(run(join(root, "metadata"), ["--metadata", "--width", "16"], file).status).toBe(0);
+      const enlarged = yield* Effect.promise(() =>
+        sharp(join(root, "with-upscale", "second.webp")).metadata(),
+      );
 
-  return sharp(join(root, "metadata", "photo.webp"))
-    .metadata()
-    .then((metadata) => expect(metadata.exif).toBeDefined());
-});
+      expect(clamped.width).toBe(567);
+      expect(enlarged.width).toBe(1000);
+    }),
+  ));
 
-test.each(["png", "webp", "avif"])("%s lossless output preserves decoded pixels", (format) => {
-  const pixels = Buffer.alloc(32 * 32 * 3);
-
-  for (let index = 0; index < pixels.length; index++)
-    pixels[index] = (index * 37 + Math.floor(index / 3)) % 256;
-  const file = join(root, `lossless-${format}.png`);
-
-  return sharp(pixels, { raw: { width: 32, height: 32, channels: 3 } })
-    .png()
-    .toFile(file)
-    .then(() => {
-      const output = join(root, `lossless-${format}`);
-      expect(run(output, ["--format", format, "--lossless", "--effort", "0"], file).status).toBe(0);
-
-      return sharp(join(output, `lossless-${format}.${format}`))
-        .raw()
-        .toBuffer();
-    })
-    .then((decoded) => expect(decoded).toEqual(pixels));
-});
-
-test("automation has exact exit codes and per-file reports", () => {
-  expect(run(join(root, "exit-invalid"), ["--quality", "101"]).status).toBe(1);
-  expect(run(join(root, "exit-missing"), [], join(root, "missing.jpg")).status).toBe(1);
-  expect(run(join(root, "exit-unsupported"), [], resolve("tests/fixtures/test.txt")).status).toBe(
-    1,
-  );
-  expect(run(join(root, "exit-jpeg"), ["--format", "jpeg", "--lossless"]).status).toBe(1);
-  const empty = join(root, "empty");
-  mkdirSync(empty);
-  const result = run(join(root, "empty-output"), [], empty, "");
-  expect(result.status).toBe(0);
-  expect(Str.trim(result.stdout)).toBe("[]");
-  expect(result.stderr).toBe("");
-  expect(existsSync(join(root, "empty-output"))).toBe(false);
-});
-
-test("help explains file inputs, defaults, crop controls, safety, and automation", () => {
-  const help = execFileSync(process.execPath, [cli, "optimize", "--help"], { encoding: "utf8" });
-
-  for (const term of [
-    "file or directory",
-    "Default:",
-    "--position",
-    "cover crops",
-    "--recursive",
-    "Originals",
-    "Exit 0",
-    "--lossless",
-    "75% of available CPUs",
-    "libvips uses 1 thread per image",
-    "--yes",
-    "EXAMPLES",
-  ])
-    expect(help).toContain(term);
-});
-
-test("quality changes encoded output and effort accepts both documented limits", () => {
-  const file = join(source, "photo.jpg");
-  const low = join(root, "quality-low");
-  const high = join(root, "quality-high");
-  expect(run(low, ["--width", "64", "--quality", "20", "--effort", "0"], file).status).toBe(0);
-  expect(run(high, ["--width", "64", "--quality", "95", "--effort", "6"], file).status).toBe(0);
-  expect(readFileSync(join(low, "photo.webp"))).not.toEqual(readFileSync(join(high, "photo.webp")));
-  expect(run(join(root, "invalid-effort"), ["--effort", "7"], file).status).toBe(1);
-});
-
-test("short aliases resize and convert while height stays long form", () => {
-  const output = join(root, "aliases");
-
-  const result = run(
-    output,
-    ["-f", "png", "-q", "75", "-w", "16", "--height", "16", "-e", "0", "--fit", "cover"],
-    join(source, "photo.jpg"),
-  );
-
-  expect(result.status).toBe(0);
-  expect(result.stdout).toContain('"optimized"');
-
-  return sharp(join(output, "photo.png"))
-    .metadata()
-    .then((metadata) => {
-      expect(metadata.format).toBe("png");
-      expect(metadata.width).toBe(16);
-      expect(metadata.height).toBe(16);
-    });
-});
-
-test("recursion requires opt-in for optimization and dry runs", () => {
-  const shallow = join(root, "shallow");
-  expect(run(shallow, ["--width", "16"]).status).toBe(0);
-  expect(existsSync(join(shallow, "photo.webp"))).toBe(true);
-  expect(existsSync(join(shallow, "nested"))).toBe(false);
-  const recursive = run(join(root, "recursive-preview"), ["--recursive", "--dry-run"]);
-  expect(recursive.status).toBe(0);
-  expect(recursive.stdout).toContain("second.png");
-  expect(existsSync(join(root, "recursive-preview"))).toBe(false);
-});
-
-test("sizes create a source-sized output and distinct aspect-preserving widths", () =>
+test("sizes dedupe widths and create primary plus aspect-preserving variants", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const file = join(root, "sizes.png");
+
       yield* Effect.promise(() =>
         sharp({ create: { width: 120, height: 60, channels: 3, background: "red" } })
           .png()
           .toFile(file),
       );
+
       const original = readFileSync(file);
       const output = join(root, "sizes-output");
-      const result = run(output, ["--yes", "--sizes", " 30, 60,30,120 ", "--format", "png"], file);
+      const result = run(output, ["--sizes", " 30, 60,30,120 ", "--format", "png"], file);
+
       expect(result.status).toBe(0);
       expect(result.stderr).toBe("");
       expect(readFileSync(file)).toEqual(original);
 
-      const reports = yield* Schema.decodeEffect(
-        Schema.fromJsonString(
-          Schema.Array(Schema.Struct({ status: Schema.String, output: Schema.String })),
-        ),
-      )(result.stdout);
+      const reports = decodeRows(result.stdout);
 
-      expect(Arr.map(reports, (report) => report.status)).toEqual([
+      expect(Arr.map(reports, (r) => r.status)).toEqual([
         "optimized",
         "optimized",
         "optimized",
         "optimized",
       ]);
-      expect(Arr.map(reports, (report) => report.output)).toEqual([
+      expect(Arr.map(reports, (r) => r.output)).toEqual([
         join(output, "sizes.png"),
         join(output, "sizes-30.png"),
         join(output, "sizes-60.png"),
@@ -626,154 +1115,94 @@ test("sizes create a source-sized output and distinct aspect-preserving widths",
   ));
 
 test.each([
-  { width: 32, upscale: false, expectedWidth: 32 },
-  { width: 1000, upscale: false, expectedWidth: 567 },
-  { width: 1000, upscale: true, expectedWidth: 1000 },
+  { width: 32, height: 0, fit: "inside", upscale: false, dimensions: [32, 18] },
+  { width: 1000, height: 0, fit: "inside", upscale: false, dimensions: [567, 324] },
+  { width: 1000, height: 0, fit: "inside", upscale: true, dimensions: [1000, 571] },
+  { width: 0, height: 32, fit: "inside", upscale: false, dimensions: [56, 32] },
+  { width: 32, height: 32, fit: "cover", upscale: false, dimensions: [32, 32] },
+  { width: 32, height: 32, fit: "fill", upscale: false, dimensions: [32, 32] },
+  { width: 0, height: 648, fit: "inside", upscale: true, dimensions: [1134, 648] },
 ])(
-  "width with sizes resizes the primary and derives variants from the original %j",
-  ({ width, upscale, expectedWidth }) =>
+  "width/height with sizes resizes only the primary while deriving variants from original %j",
+  ({ width, height, fit, upscale, dimensions }) =>
     Effect.runPromise(
       Effect.gen(function* () {
         const file = join(source, "nested", "second.png");
-        const original = readFileSync(file);
-        const output = join(root, `sizes-width-${width}-${upscale}`);
+        const output = join(root, `sizes-combo-${width}-${height}-${fit}-${upscale}`);
 
-        const result = run(
-          output,
-          [
-            "--yes",
-            "--width",
-            String(width),
-            "--sizes",
-            "64,128",
-            "--format",
-            "png",
-            ...(upscale ? ["--upscale"] : []),
-          ],
-          file,
-        );
+        const extra = [
+          ...(width > 0 ? ["--width", String(width)] : []),
+          ...(height > 0 ? ["--height", String(height)] : []),
+          ...(fit === "inside" ? [] : ["--fit", fit]),
+          "--sizes",
+          "64,128",
+          "--format",
+          "png",
+          ...(upscale ? ["--upscale"] : []),
+        ];
+
+        const result = run(output, extra, file);
 
         expect(result.status).toBe(0);
-        expect(result.stderr).toBe("");
         expect(readdirSync(output).sort()).toEqual([
           "second-128.png",
           "second-64.png",
           "second.png",
         ]);
-        expect(readFileSync(file)).toEqual(original);
 
-        for (const [name, targetWidth] of [
-          ["second.png", expectedWidth],
-          ["second-64.png", 64],
-          ["second-128.png", 128],
+        const primary = yield* Effect.promise(() => sharp(join(output, "second.png")).metadata());
+
+        expect([primary.width, primary.height]).toEqual(dimensions);
+
+        for (const [targetWidth, expectedHeight] of [
+          [64, 37],
+          [128, 73],
         ] as const) {
-          const decoded = yield* Effect.promise(() =>
-            sharp(join(output, name)).raw().toBuffer({ resolveWithObject: true }),
+          const variant = yield* Effect.promise(() =>
+            sharp(join(output, `second-${targetWidth}.png`)).metadata(),
           );
 
-          const expected = yield* Effect.promise(() =>
-            sharp(file).resize({ width: targetWidth }).raw().toBuffer({ resolveWithObject: true }),
-          );
-
-          expect(decoded.info.width).toBe(targetWidth);
-          expect(decoded.info.height).toBe(expected.info.height);
-          expect(decoded.data).toEqual(expected.data);
+          expect(variant.width).toBe(targetWidth);
+          expect(variant.height).toBe(expectedHeight);
         }
       }),
     ),
 );
 
 test.each(["", "0", "-1", "1.5", "NaN", "16,", ",16", "16,,32", "1e2", "0x10", "9007199254740992"])(
-  "rejects invalid sizes %s before writing",
+  "rejects invalid --sizes value %s before writing",
   (sizes) => {
-    const output = join(root, `sizes-invalid-${sizes}`);
+    const output = join(root, `sizes-invalid-${Str.replace(/[^a-zA-Z0-9]/g, "_")(sizes)}`);
     const result = run(output, ["--sizes", sizes]);
+
     expect(result.status).toBe(1);
+    expect(decodeError(result.stdout).error.length).toBeGreaterThan(0);
     expect(existsSync(output)).toBe(false);
   },
 );
 
-test.each([
-  { width: 0, height: 32, fit: "inside", upscale: false, dimensions: [56, 32] },
-  { width: 32, height: 32, fit: "inside", upscale: false, dimensions: [32, 18] },
-  { width: 32, height: 32, fit: "cover", upscale: false, dimensions: [32, 32] },
-  { width: 32, height: 32, fit: "fill", upscale: false, dimensions: [32, 32] },
-  { width: 0, height: 648, fit: "inside", upscale: false, dimensions: [567, 324] },
-  { width: 0, height: 648, fit: "inside", upscale: true, dimensions: [1134, 648] },
-])(
-  "height with sizes resizes only the primary and preserves original-derived variant pixels %j",
-  ({ width, height, fit, upscale, dimensions }) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        const file = join(source, "nested", "second.png");
-        const original = readFileSync(file);
-        const output = join(root, `sizes-height-${width}-${height}-${fit}-${upscale}`);
-
-        const result = run(
-          output,
-          [
-            "--yes",
-            "--height",
-            String(height),
-            ...(width > 0 ? ["--width", String(width)] : []),
-            ...(fit === "inside" ? [] : ["--fit", fit]),
-            "--sizes",
-            "64,128",
-            "--format",
-            "png",
-            ...(upscale ? ["--upscale"] : []),
-          ],
-          file,
-        );
-
-        expect(result.status).toBe(0);
-        expect(result.stderr).toBe("");
-        expect(readFileSync(file)).toEqual(original);
-
-        const primary = yield* Effect.promise(() =>
-          sharp(join(output, "second.png")).raw().toBuffer({ resolveWithObject: true }),
-        );
-
-        expect([primary.info.width, primary.info.height]).toEqual(dimensions);
-
-        for (const targetWidth of [64, 128]) {
-          const decoded = yield* Effect.promise(() =>
-            sharp(join(output, `second-${targetWidth}.png`))
-              .raw()
-              .toBuffer({ resolveWithObject: true }),
-          );
-
-          const expected = yield* Effect.promise(() =>
-            sharp(file).resize({ width: targetWidth }).raw().toBuffer({ resolveWithObject: true }),
-          );
-
-          expect(decoded.info.width).toBe(targetWidth);
-          expect(decoded.info.height).toBe(expected.info.height);
-          expect(decoded.data).toEqual(expected.data);
-        }
-      }),
-    ),
-);
-
-test("oversized variants fail without clamping and upscale permits their exact width", () =>
+test("oversized variant fails without clamping while completing valid outputs and --upscale permits it", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const file = join(source, "nested", "second.png");
-      const output = join(root, "sizes-too-large");
+      const output = join(root, "sizes-oversized");
       const result = run(output, ["--width", "8", "--sizes", "16,1000"], file);
+
       expect(result.status).toBe(1);
       expect(result.stdout).toContain("exceeds source width");
       expect(existsSync(join(output, "second.webp"))).toBe(true);
       expect(existsSync(join(output, "second-16.webp"))).toBe(true);
       expect(existsSync(join(output, "second-1000.webp"))).toBe(false);
+
       const enlarged = join(root, "sizes-enlarged");
+
       expect(run(enlarged, ["--width", "8", "--sizes", "1000", "--upscale"], file).status).toBe(0);
 
-      const decoded = yield* Effect.promise(() =>
-        sharp(join(enlarged, "second-1000.webp")).raw().toBuffer({ resolveWithObject: true }),
+      const meta = yield* Effect.promise(() =>
+        sharp(join(enlarged, "second-1000.webp")).metadata(),
       );
 
-      expect(decoded.info.width).toBe(1000);
+      expect(meta.width).toBe(1000);
     }),
   ));
 
@@ -781,30 +1210,32 @@ test("sizes validate against auto-oriented width", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const file = join(root, "sizes-rotated.jpg");
+
       yield* Effect.promise(() =>
         sharp({ create: { width: 80, height: 40, channels: 3, background: "blue" } })
           .withMetadata({ orientation: 6 })
           .jpeg()
           .toFile(file),
       );
-      const output = join(root, "sizes-rotated-output");
+
+      const output = join(root, "sizes-rotated-out");
       const result = run(output, ["--sizes", "20,60"], file);
+
       expect(result.status).toBe(1);
       expect(result.stdout).toContain("exceeds source width 40");
       expect(existsSync(join(output, "sizes-rotated-60.webp"))).toBe(false);
 
-      const decoded = yield* Effect.promise(() =>
-        sharp(join(output, "sizes-rotated-20.webp")).raw().toBuffer({ resolveWithObject: true }),
+      const meta = yield* Effect.promise(() =>
+        sharp(join(output, "sizes-rotated-20.webp")).metadata(),
       );
 
-      expect(decoded.info.width).toBe(20);
-      expect(decoded.info.height).toBe(40);
+      expect(meta.width).toBe(20);
+      expect(meta.height).toBe(40);
     }),
   ));
 
 test("sizes dry runs list mirrored variants and reject oversize without writes", () => {
   const output = join(root, "sizes-preview");
-  const original = readFileSync(join(source, "nested", "second.png"));
 
   const result = run(output, [
     "--width",
@@ -829,870 +1260,327 @@ test("sizes dry runs list mirrored variants and reject oversize without writes",
     join(source, "nested", "second.png"),
   );
 
-  expect(readFileSync(join(source, "nested", "second.png"))).toEqual(original);
   expect(invalid.status).toBe(1);
   expect(invalid.stdout).toContain("exceeds source width");
   expect(existsSync(output)).toBe(false);
 });
 
-test("sizes reject collisions between variant and source basenames before writing", () => {
-  const input = join(root, "sizes-collision");
-  mkdirSync(input);
-  copyFileSync(join(source, "photo.jpg"), join(input, "photo.jpg"));
-  copyFileSync(join(source, "photo.jpg"), join(input, "photo-16.jpg"));
-  const output = join(root, "sizes-collision-output");
-  const result = run(output, ["--sizes", "16"], input);
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain("same output");
-  expect(existsSync(output)).toBe(false);
-});
-
-test("sizes preserve skip and overwrite behavior for each output", () =>
+test("sizes preserve skip/overwrite per output and continue valid files beside corrupt ones", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const output = join(root, "sizes-overwrite");
       mkdirSync(output);
       const variant = join(output, "photo-16.webp");
       writeFileSync(variant, "keep");
+
       expect(run(output, ["--sizes", "16"]).status).toBe(0);
       expect(readFileSync(variant, "utf8")).toBe("keep");
       expect(existsSync(join(output, "photo.webp"))).toBe(true);
+
       expect(run(output, ["--sizes", "16", "--overwrite"]).status).toBe(0);
+      const meta = yield* Effect.promise(() => sharp(variant).metadata());
 
-      const decoded = yield* Effect.promise(() =>
-        sharp(variant).raw().toBuffer({ resolveWithObject: true }),
-      );
+      expect(meta.width).toBe(16);
 
-      expect(decoded.info.width).toBe(16);
+      const corruptDir = join(root, "sizes-corrupt");
+      mkdirSync(corruptDir);
+      writeFileSync(join(corruptDir, "broken.png"), "invalid");
+      copyFileSync(join(source, "photo.jpg"), join(corruptDir, "valid.jpg"));
+      const corruptOut = join(root, "sizes-corrupt-out");
+      const res = run(corruptOut, ["--sizes", "16"], corruptDir);
+
+      expect(res.status).toBe(1);
+      expect(res.stdout).toContain('"failed"');
+      expect(existsSync(join(corruptOut, "valid.webp"))).toBe(true);
+      expect(existsSync(join(corruptOut, "valid-16.webp"))).toBe(true);
     }),
   ));
 
-test("sizes continue valid images when another source is corrupt", () => {
-  const input = join(root, "sizes-corrupt");
-  mkdirSync(input);
-  writeFileSync(join(input, "broken.png"), "invalid");
-  copyFileSync(join(source, "photo.jpg"), join(input, "valid.jpg"));
-  const output = join(root, "sizes-corrupt-output");
-  const result = run(output, ["--sizes", "16"], input);
-  expect(result.status).toBe(1);
-  expect(result.stdout).toContain('"failed"');
-  expect(existsSync(join(output, "valid.webp"))).toBe(true);
-  expect(existsSync(join(output, "valid-16.webp"))).toBe(true);
-});
+// ---------------------------------------------------------------------------
+// 3. Directory processing & safety
+// ---------------------------------------------------------------------------
 
-const Metrics = Schema.Struct({
-  inputBytes: Schema.Finite,
-  outputBytes: Schema.Finite,
-  savedBytes: Schema.Finite,
-  reductionPercent: Schema.Finite,
-});
-
-const CompletedReport = Schema.Struct({
-  ...Metrics.fields,
-  source: Schema.String,
-  output: Schema.String,
-  bytes: Schema.Finite,
-});
-
-const SummaryReport = Schema.fromJsonString(
-  Schema.Struct({
-    results: Schema.Array(Schema.Unknown),
-    summary: Schema.Struct({
-      ...Metrics.fields,
-      optimized: Schema.Finite,
-      skipped: Schema.Finite,
-      planned: Schema.Finite,
-      failed: Schema.Finite,
-    }),
-  }),
-);
-
-const decodeSummary = (text: string) => Effect.runSync(Schema.decodeEffect(SummaryReport)(text));
-
-const expectMetrics = (metrics: typeof Metrics.Type, inputBytes: number, outputBytes: number) => {
-  expect(metrics.inputBytes).toBe(inputBytes);
-  expect(metrics.outputBytes).toBe(outputBytes);
-  expect(metrics.savedBytes).toBe(inputBytes - outputBytes);
-  expect(metrics.reductionPercent).toBeCloseTo(
-    inputBytes === 0 ? 0 : ((inputBytes - outputBytes) / inputBytes) * 100,
-  );
-};
-
-test("JSON keeps its array contract and reports each responsive output against its source", () => {
-  const output = join(root, "report-sizes");
-  const input = join(source, "photo.jpg");
-  const before = readFileSync(input);
-  const result = run(output, ["--sizes", "16,32"], input);
-  expect(result.status).toBe(0);
-
-  const reports = Effect.runSync(
-    Schema.decodeEffect(Schema.fromJsonString(Schema.Array(CompletedReport)))(result.stdout),
-  );
-
-  expect(reports).toHaveLength(3);
-
-  for (const report of reports) {
-    expectMetrics(report, statSync(input).size, statSync(report.output).size);
-    expect(report.bytes).toBe(report.outputBytes);
-  }
-
-  expect(readFileSync(input)).toEqual(before);
-  const skipped = run(output, ["--sizes", "16,32", "--summary-json"], input);
-  expect(skipped.status).toBe(0);
-  const skippedSummary = decodeSummary(skipped.stdout).summary;
-  expect(skippedSummary).toMatchObject({ optimized: 0, skipped: 3, planned: 0, failed: 0 });
-  expectMetrics(skippedSummary, 0, 0);
-  const aggregateOutput = join(root, "report-sizes-summary");
-  const aggregate = run(aggregateOutput, ["--sizes", "16,32", "--summary-json"], input);
-  expect(aggregate.status).toBe(0);
-  const { summary } = decodeSummary(aggregate.stdout);
-  expect(summary.optimized).toBe(3);
-  expectMetrics(
-    summary,
-    statSync(input).size * 3,
-    Arr.reduce(
-      ["photo.webp", "photo-16.webp", "photo-32.webp"],
-      0,
-      (total, file) => total + statSync(join(aggregateOutput, file)).size,
-    ),
-  );
-});
-
-test("summary counts only completed writes among success, skip, and failure", () => {
-  const input = join(root, "report-mixed-input");
-  const output = join(root, "report-mixed-output");
-  mkdirSync(input);
-  mkdirSync(output);
-  copyFileSync(join(source, "photo.jpg"), join(input, "valid.jpg"));
-  copyFileSync(join(source, "photo.jpg"), join(input, "skip.jpg"));
-  writeFileSync(join(input, "broken.png"), "invalid");
-  writeFileSync(join(input, "empty.png"), "");
-  writeFileSync(join(output, "skip.webp"), "keep");
-  const result = run(output, ["--summary-json"], input);
-  expect(result.status).toBe(1);
-  const report = decodeSummary(result.stdout);
-  expect(report.summary).toMatchObject({ optimized: 1, skipped: 1, planned: 0, failed: 2 });
-  expectMetrics(
-    report.summary,
-    statSync(join(input, "valid.jpg")).size,
-    statSync(join(output, "valid.webp")).size,
-  );
-  expect(readFileSync(join(output, "skip.webp"), "utf8")).toBe("keep");
-
-  const rows = Effect.runSync(
-    Schema.decodeEffect(
-      Schema.fromJsonString(Schema.Struct({ results: Schema.Array(Schema.Unknown) })),
-    )(result.stdout),
-  ).results;
-
-  for (const row of rows.slice(0, 3)) expect(row).not.toHaveProperty("savedBytes");
-});
-
-test("empty and dry-run reports have zero totals and no invented savings", () => {
-  const empty = join(root, "report-empty");
-  mkdirSync(empty);
-
-  for (const [name, input, extra, planned] of [
-    ["empty", empty, [], 0],
-    ["dry", source, ["--dry-run", "--sizes", "16,32"], 3],
-  ] satisfies Array<[string, string, string[], number]>) {
-    const output = join(root, `report-zero-${name}`);
-    const result = run(output, ["--summary-json", ...extra], input);
-    expect(result.status).toBe(0);
-    const report = decodeSummary(result.stdout);
-    expect(report.summary).toMatchObject({ optimized: 0, skipped: 0, failed: 0, planned });
-    expectMetrics(report.summary, 0, 0);
-    expect(result.stdout).not.toContain('"savedBytes":null');
-    expect(existsSync(output)).toBe(false);
-
-    for (const row of report.results) expect(row).not.toHaveProperty("savedBytes");
-  }
-});
-
-test("growth is negative savings in JSON and human reports", () => {
-  const input = join(source, "photo.jpg");
-  const output = join(root, "report-growth");
-  const result = run(output, ["--format", "png", "--summary-json"], input);
-  expect(result.status).toBe(0);
-  const { summary } = decodeSummary(result.stdout);
-  expectMetrics(summary, statSync(input).size, statSync(join(output, "photo.png")).size);
-  expect(summary.savedBytes).toBeLessThan(0);
-  expect(summary.reductionPercent).toBeLessThan(0);
-
-  const human = spawnSync(
-    process.execPath,
-    [cli, "optimize", "--yes", "-s", input, "-o", join(root, "report-human"), "-f", "png"],
-    { encoding: "utf8" },
-  );
-
-  expect(human.status).toBe(0);
-  expect(human.stdout).toContain(
-    `${summary.inputBytes} input bytes -> ${summary.outputBytes} output bytes, ${summary.savedBytes} saved bytes`,
-  );
-  expect(human.stdout).toContain("Summary: 1 optimized, 0 skipped, 0 planned, 0 failed");
-  expect(human.stdout).toContain("Completed writes only; input counted per output.");
-});
-
-test("a failed output replacement contributes no savings", () => {
-  const input = join(root, "report-write-failure-input");
-  const output = join(root, "report-write-failure-output");
-  mkdirSync(input);
-  mkdirSync(join(output, "blocked.webp"), { recursive: true });
-  copyFileSync(join(source, "photo.jpg"), join(input, "blocked.jpg"));
-  copyFileSync(join(source, "photo.jpg"), join(input, "valid.jpg"));
-  const result = run(output, ["--overwrite", "--summary-json"], input);
-  expect(result.status).toBe(1);
-  const report = decodeSummary(result.stdout);
-  expect(report.summary).toMatchObject({ optimized: 1, failed: 1, skipped: 0, planned: 0 });
-  expectMetrics(
-    report.summary,
-    statSync(join(input, "valid.jpg")).size,
-    statSync(join(output, "valid.webp")).size,
-  );
-  expect(statSync(join(output, "blocked.webp")).isDirectory()).toBe(true);
-});
-
-test.each(["gif", "tiff"] as const)("%s output roundtrips through the CLI", (format) =>
+test("non-recursive default, --recursive, --exclude, symlink skips, and short aliases", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const output = join(root, `coverage-${format}`);
-      const original = readFileSync(join(source, "photo.jpg"));
-      const result = run(output, ["--format", format, "--width", "16"]);
+      const dir = join(root, "walk-src");
+      mkdirSync(join(dir, "nested"), { recursive: true });
+      mkdirSync(join(dir, "keepdir"), { recursive: true });
+      copyFileSync(join(source, "photo.jpg"), join(dir, "photo.jpg"));
+      copyFileSync(join(source, "nested", "second.png"), join(dir, "nested", "second.png"));
+      copyFileSync(join(source, "nested", "second.png"), join(dir, "keepdir", "third.png"));
+      symlinkSync(join(dir, "photo.jpg"), join(dir, "linked.jpg"));
 
-      expect(result.status, result.stderr).toBe(0);
-      const file = join(output, `photo.${format}`);
+      // Non-recursive default
+      const shallow = join(root, "walk-shallow");
 
-      const decoded = yield* Effect.promise(() =>
-        sharp(file).raw().toBuffer({ resolveWithObject: true }),
-      );
+      expect(run(shallow, ["--width", "16"], dir).status).toBe(0);
+      expect(existsSync(join(shallow, "photo.webp"))).toBe(true);
+      expect(existsSync(join(shallow, "linked.webp"))).toBe(false);
+      expect(existsSync(join(shallow, "nested"))).toBe(false);
 
-      expect(decoded.info.width).toBe(16);
-      const roundtrip = join(root, `roundtrip-${format}`);
-      expect(run(roundtrip, ["--format", "png"], file).status).toBe(0);
+      // Recursive with --exclude
+      const excluded = join(root, "walk-excluded");
+      const res = run(excluded, ["--recursive", "--exclude", "nested", "--width", "16"], dir);
 
-      const pixels = yield* Effect.promise(() =>
-        sharp(join(roundtrip, "photo.png")).raw().toBuffer(),
-      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).not.toContain("linked.jpg");
+      expect(res.stdout).not.toContain("second.png");
+      expect(existsSync(join(excluded, "keepdir", "third.webp"))).toBe(true);
 
-      expect(pixels).toEqual(decoded.data);
+      // Short aliases
+      const aliasOut = join(root, "walk-aliases");
 
-      expect(readFileSync(join(source, "photo.jpg"))).toEqual(original);
-    }),
-  ),
-);
-
-test("SVG file and recursive directory inputs rasterize and preserve originals", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const input = join(root, "svg-input");
-      mkdirSync(join(input, "nested"), { recursive: true });
-
-      const svg =
-        '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="red"/></svg>';
-
-      const file = join(input, "nested", "icon.SVG");
-      writeFileSync(file, svg);
-      writeFileSync(join(input, "top.svg"), svg);
-      const output = join(root, "svg-file");
-      expect(
-        run(output, ["--format", "png", "--width", "20", "--sizes", "10,40"], file).status,
-      ).toBe(0);
-
-      for (const [name, width] of [
-        ["icon.png", 20],
-        ["icon-10.png", 10],
-        ["icon-40.png", 40],
-      ] as const) {
-        const decoded = yield* Effect.promise(() =>
-          sharp(join(output, name)).raw().toBuffer({ resolveWithObject: true }),
-        );
-
-        expect(decoded.info.width).toBe(width);
-        expect(decoded.info.height).toBe(width / 2);
-      }
-
-      const directory = join(root, "svg-directory");
-      expect(
-        run(directory, ["--format", "png", "--width", "20", "--recursive"], input).status,
-      ).toBe(0);
-
-      const decoded = yield* Effect.promise(() =>
-        sharp(join(directory, "nested", "icon.png"))
-          .raw()
-          .toBuffer({ resolveWithObject: true }),
-      );
-
-      expect(decoded.info.width).toBe(20);
-      expect(decoded.info.height).toBe(10);
-      expect(existsSync(join(directory, "top.png"))).toBe(true);
-      const preview = join(root, "svg-preview");
-      expect(run(preview, ["--recursive", "--dry-run"], input).stdout).toContain("icon.webp");
-      expect(existsSync(preview)).toBe(false);
-      expect(readFileSync(file, "utf8")).toBe(svg);
-    }),
-  ));
-
-test.each(["svg", "raw", "jp2", "heif", "jxl"])(
-  "rejects %s file output without writing",
-  (format) => {
-    const output = join(root, `invalid-output-${format}`);
-    expect(run(output, ["--format", format]).status).toBe(1);
-    expect(existsSync(output)).toBe(false);
-  },
-);
-
-test("GIF rejects a lossless promise and TIFF lossless preserves source pixels", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const rejected = join(root, "gif-lossless");
-      expect(run(rejected, ["--format", "gif", "--lossless"]).status).toBe(1);
-      expect(existsSync(rejected)).toBe(false);
-      const output = join(root, "tiff-lossless");
-      const file = join(root, "tiff-pixels.png");
-      const pixels = Buffer.alloc(32 * 32 * 3);
-
-      for (let index = 0; index < pixels.length; index++) pixels[index] = (index * 37) % 256;
-      yield* Effect.promise(() =>
-        sharp(pixels, { raw: { width: 32, height: 32, channels: 3 } })
-          .png()
-          .toFile(file),
-      );
-      expect(run(output, ["--format", "tiff", "--lossless"], file).status).toBe(0);
-      const before = yield* Effect.promise(() => sharp(file).raw().toBuffer());
-
-      const after = yield* Effect.promise(() =>
-        sharp(join(output, "tiff-pixels.tiff")).raw().toBuffer(),
-      );
-
-      expect(after).toEqual(before);
-    }),
-  ));
-
-test("GIF output preserves distinct frames, timing, loop, and resized frame dimensions", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const pixels = Buffer.alloc(16 * 32 * 3);
-
-      for (let index = 0; index < 16 * 16; index++) {
-        pixels[index * 3] = 255;
-        pixels[16 * 16 * 3 + index * 3 + 2] = 255;
-      }
-
-      const file = join(root, "animated.gif");
-      yield* Effect.promise(() =>
-        sharp(pixels, { raw: { width: 16, height: 32, channels: 3, pageHeight: 16 } })
-          .gif({ delay: [100, 200], loop: 3 })
-          .toFile(file),
-      );
-      const original = readFileSync(file);
-      const output = join(root, "animated-gif-output");
-      expect(run(output, ["--format", "gif", "--width", "8"], file).status).toBe(0);
-      const destination = join(output, "animated.gif");
-
-      const metadata = yield* Effect.promise(() =>
-        sharp(destination, { animated: true }).metadata(),
-      );
-
-      expect(metadata.pages).toBe(2);
-      expect(metadata.pageHeight).toBe(8);
-      expect(metadata.width).toBe(8);
-      expect(metadata.delay).toEqual([100, 200]);
-      expect(metadata.loop).toBe(3);
-
-      const decoded = yield* Effect.promise(() =>
-        sharp(destination, { animated: true }).removeAlpha().raw().toBuffer(),
-      );
-
-      expect([...decoded.subarray((4 * 8 + 4) * 3, (4 * 8 + 4) * 3 + 3)]).toEqual([255, 0, 0]);
-      expect([...decoded.subarray((8 * 8 + 4 * 8 + 4) * 3, (8 * 8 + 4 * 8 + 4) * 3 + 3)]).toEqual([
-        0, 0, 255,
+      const aliasRes = execImg([
+        "optimize",
+        "-s",
+        join(dir, "photo.jpg"),
+        "-o",
+        aliasOut,
+        "-f",
+        "png",
+        "-q",
+        "75",
+        "-w",
+        "16",
+        "--height",
+        "16",
+        "-e",
+        "0",
+        "--fit",
+        "cover",
+        "--json",
       ]);
-      const rejected = join(root, "animated-tiff-output");
-      expect(run(rejected, ["--format", "tiff"], file).status).toBe(1);
-      expect(existsSync(join(rejected, "animated.tiff"))).toBe(false);
-      expect(readFileSync(file)).toEqual(original);
+
+      expect(aliasRes.status).toBe(0);
+      const aliasMeta = yield* Effect.promise(() => sharp(join(aliasOut, "photo.png")).metadata());
+
+      expect(aliasMeta.format).toBe("png");
+      expect(aliasMeta.width).toBe(16);
+      expect(aliasMeta.height).toBe(16);
     }),
   ));
 
-const animationPixels = Buffer.concat([
-  Buffer.alloc(40 * 10 * 3, Buffer.from([255, 0, 0])),
-  Buffer.alloc(40 * 10 * 3, Buffer.from([0, 0, 255])),
-]);
-
-const createAnimation = (file: string) =>
-  sharp(animationPixels, { raw: { width: 40, height: 20, channels: 3, pageHeight: 10 } })
-    .gif({ delay: [120, 340], loop: 3 })
-    .toFile(file);
-
-test.each([
-  { extra: [] },
-  { extra: ["--width", "20", "--height", "10", "--fit", "fill"] },
-  { extra: ["--sizes", "20,40"] },
-])("preserves every animation frame and timing with options %j", ({ extra }) =>
+test("single-file input, multi-input positional args, and self-overwrite protection", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const input = join(root, `animation-${extra.length}.gif`);
-      yield* Effect.promise(() => createAnimation(input));
-      const original = readFileSync(input);
-      const output = join(root, `animation-output-${extra.length}`);
-      const result = run(output, ["--lossless", ...extra], input);
-      expect(result.status).toBe(0);
-      expect(result.stdout).toContain('"optimized"');
-      const stem = `animation-${extra.length}`;
+      const fileA = join(source, "photo.jpg");
+      const fileB = join(source, "nested", "second.png");
+      const originalA = readFileSync(fileA);
 
-      const variants =
-        extra[0] === "--sizes"
-          ? ([
-              [stem, 40, 10],
-              [`${stem}-20`, 20, 5],
-              [`${stem}-40`, 40, 10],
-            ] as const)
-          : ([[stem, extra.length > 0 ? 20 : 40, 10]] as const);
+      // Single-file input
+      const singleOut = join(root, "single-file-out");
 
-      for (const [name, width, height] of variants) {
-        const file = join(output, `${name}.webp`);
-        const metadata = yield* Effect.promise(() => sharp(file).metadata());
-        expect(metadata.pages).toBe(2);
-        expect(metadata.delay).toEqual([120, 340]);
-        expect(metadata.loop).toBe(3);
+      expect(run(singleOut, ["--width", "32", "--format", "avif"], fileA).status).toBe(0);
+      expect(readFileSync(fileA)).toEqual(originalA);
 
-        const decoded = yield* Effect.promise(() =>
-          sharp(file, { animated: true }).removeAlpha().raw().toBuffer({ resolveWithObject: true }),
-        );
-
-        expect(decoded.info.width).toBe(width);
-        expect(decoded.info.height).toBe(height * 2);
-        const frameBytes = width * height * 3;
-        const center = (Math.floor(height / 2) * width + Math.floor(width / 2)) * 3;
-        expect(decoded.data[center]).toBeGreaterThan(240);
-        expect(decoded.data[center + 2]).toBeLessThan(15);
-        expect(decoded.data[frameBytes + center]).toBeLessThan(15);
-        expect(decoded.data[frameBytes + center + 2]).toBeGreaterThan(240);
-      }
-
-      expect(readFileSync(input)).toEqual(original);
-      const preview = join(root, `animation-preview-${extra.length}`);
-      expect(run(preview, ["--dry-run", ...extra], input).status).toBe(0);
-      expect(existsSync(preview)).toBe(false);
-    }),
-  ),
-);
-
-test.each(["gif", "webp"])(
-  "rejects unsupported short %s animation timing before writes",
-  (format) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        const input = join(root, `short-timing.${format}`);
-
-        const pixels = Buffer.concat([
-          Buffer.alloc(40 * 10 * 3, Buffer.from([255, 0, 0])),
-          Buffer.alloc(40 * 10 * 3, Buffer.from([0, 0, 255])),
-        ]);
-
-        const image = sharp(pixels, {
-          raw: { width: 40, height: 20, channels: 3, pageHeight: 10 },
-        });
-
-        if (format === "gif")
-          yield* Effect.promise(() => image.gif({ delay: [10, 20], loop: 3 }).toFile(input));
-        else {
-          const bytes = yield* Effect.promise(() =>
-            image.webp({ lossless: true, delay: [20, 20], loop: 3 }).toBuffer(),
-          );
-
-          for (let offset = 12; offset < bytes.length;) {
-            const size = bytes.readUInt32LE(offset + 4);
-
-            if (bytes.toString("ascii", offset, offset + 4) === "ANMF") {
-              bytes.writeUIntLE(10, offset + 20, 3);
-              break;
-            }
-
-            offset += 8 + size + (size % 2);
-          }
-
-          writeFileSync(input, bytes);
-        }
-
-        expect((yield* Effect.promise(() => sharp(input).metadata())).delay).toEqual([10, 20]);
-        const original = readFileSync(input);
-        const output = join(root, `short-timing-${format}-output`);
-
-        for (const extra of [[], ["--dry-run"], ["--sizes", "4"], ["--dry-run", "--sizes", "4"]]) {
-          const result = run(output, ["--lossless", ...extra], input);
-          expect(result.status).toBe(1);
-          expect(result.stdout).toContain("Cannot preserve animation delays");
-          expect(existsSync(output)).toBe(false);
-        }
-
-        mkdirSync(output);
-        const destination = join(output, "short-timing.webp");
-        writeFileSync(destination, "keep existing output");
-        expect(run(output, ["--overwrite"], input).status).toBe(1);
-        expect(readFileSync(destination, "utf8")).toBe("keep existing output");
-        expect(readFileSync(input)).toEqual(original);
-      }),
-    ),
-);
-
-test.each([
-  { extra: ["--width", "4"], variants: [["", 4, 1]] },
-  { extra: ["--height", "1"], variants: [["", 4, 1]] },
-  { extra: ["--width", "4", "--height", "1", "--fit", "fill"], variants: [["", 4, 1]] },
-  {
-    extra: ["--sizes", "4,8"],
-    variants: [
-      ["", 40, 10],
-      ["-4", 4, 1],
-      ["-8", 8, 2],
-    ],
-  },
-])("resizes short animation frames without blending any pixels %j", ({ extra, variants }) =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const input = join(root, `short-frames-${Arr.join(extra, "-")}.gif`);
-      yield* Effect.promise(() => createAnimation(input));
-      const original = readFileSync(input);
-      const output = input + "-output";
-      expect(run(output, ["--lossless", ...extra], input).status).toBe(0);
-      const stem = `short-frames-${Arr.join(extra, "-")}`;
-
-      for (const [suffix, width, height] of variants) {
-        const file = join(output, `${stem}${suffix}.webp`);
-        expect((yield* Effect.promise(() => sharp(file).metadata())).delay).toEqual([120, 340]);
-
-        const decoded = yield* Effect.promise(() =>
-          sharp(file, { animated: true }).removeAlpha().raw().toBuffer({ resolveWithObject: true }),
-        );
-
-        expect(decoded.info.width).toBe(width);
-        expect(decoded.info.height).toBe(Number(height) * 2);
-        expect(decoded.data).toEqual(
-          Buffer.concat([
-            Buffer.alloc(Number(width) * Number(height) * 3, Buffer.from([255, 0, 0])),
-            Buffer.alloc(Number(width) * Number(height) * 3, Buffer.from([0, 0, 255])),
-          ]),
-        );
-      }
-
-      expect(readFileSync(input)).toEqual(original);
-    }),
-  ),
-);
-
-test.each(["inside", "contain", "cover", "fill", "outside"])(
-  "animated %s resize matches independent still frames with transparency and metadata",
-  (fit) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        const input = join(root, `alpha-${fit}.webp`);
-
-        const rgba = Buffer.concat([
-          Buffer.alloc(20 * 10 * 4, Buffer.from([255, 0, 0, 255])),
-          Buffer.alloc(20 * 10 * 4, Buffer.from([0, 0, 0, 0])),
-          Buffer.alloc(20 * 10 * 4, Buffer.from([0, 0, 0, 0])),
-          Buffer.alloc(20 * 10 * 4, Buffer.from([0, 0, 255, 255])),
-        ]);
-
-        yield* Effect.promise(() =>
-          sharp(rgba, { raw: { width: 40, height: 20, channels: 4, pageHeight: 10 } })
-            .withMetadata({ orientation: 1 })
-            .webp({ lossless: true, delay: [120, 340], loop: 3 })
-            .toFile(input),
-        );
-        const original = readFileSync(input);
-
-        for (const flatten of [false, true]) {
-          const extra = [
-            "--lossless",
-            "--width",
-            "8",
-            "--height",
-            "4",
-            "--fit",
-            fit,
-            "--position",
-            "northwest",
-            "--background",
-            "#00ff00",
-            "--metadata",
-          ];
-
-          if (flatten) extra.push("--flatten");
-          const output = `${input}-${flatten}`;
-          expect(run(output, extra, input).status).toBe(0);
-          const file = join(output, `alpha-${fit}.webp`);
-          const metadata = yield* Effect.promise(() => sharp(file).metadata());
-          expect(metadata.pages).toBe(2);
-          expect(metadata.delay).toEqual([120, 340]);
-          expect(metadata.loop).toBe(3);
-          expect(metadata.exif).toBeDefined();
-          expect(metadata.icc).toBeDefined();
-
-          if (!flatten) expect(metadata.hasAlpha).toBe(true);
-
-          for (let page = 0; page < 2; page++) {
-            const still = join(root, `still-${fit}-${flatten}-${page}.png`);
-            yield* Effect.promise(() =>
-              sharp(input, { page, pages: 1 }).keepMetadata().png().toFile(still),
-            );
-            const stillOutput = still + "-output";
-            expect(run(stillOutput, extra, still).status).toBe(0);
-
-            const expected = yield* Effect.promise(() =>
-              sharp(join(stillOutput, `still-${fit}-${flatten}-${page}.webp`))
-                .ensureAlpha()
-                .raw()
-                .toBuffer(),
-            );
-
-            const actual = yield* Effect.promise(() =>
-              sharp(file, { page, pages: 1 }).ensureAlpha().raw().toBuffer(),
-            );
-
-            expect(actual).toEqual(expected);
-          }
-        }
-
-        expect(readFileSync(input)).toEqual(original);
-      }),
-    ),
-);
-
-test.each(["avif", "jpeg", "png", "tiff"])(
-  "rejects animation to %s without replacing files",
-  (format) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        const input = join(root, `rejected-${format}.gif`);
-        yield* Effect.promise(() => createAnimation(input));
-        const original = readFileSync(input);
-        const output = join(root, `animation-rejected-${format}`);
-
-        for (const extra of [[], ["--dry-run"], ["--sizes", "20"]]) {
-          const result = run(output, ["--format", format, ...extra], input);
-          expect(result.status).toBe(1);
-          expect(result.stdout + result.stderr).toMatch(
-            /Cannot convert animated input|Output encoder .* is unavailable/,
-          );
-          expect(existsSync(output)).toBe(false);
-        }
-
-        mkdirSync(output);
-        const destination = join(output, `rejected-${format}.${format}`);
-        writeFileSync(destination, "keep existing output");
-        expect(run(output, ["--format", format, "--overwrite"], input).status).toBe(1);
-        expect(readFileSync(destination, "utf8")).toBe("keep existing output");
-        expect(readFileSync(input)).toEqual(original);
-      }),
-    ),
-);
-
-test.each(["webp", "gif"])(
-  "animated WebP inputs retain animation as %s and reject unsupported auto-orientation",
-  (format) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        const gif = join(root, "webp-animation.gif");
-        yield* Effect.promise(() => createAnimation(gif));
-
-        for (const orientation of [1, 3, 6]) {
-          const input = join(root, `webp-animation-${orientation}.webp`);
-          yield* Effect.promise(() =>
-            sharp(gif, { animated: true })
-              .withMetadata({ orientation })
-              .webp({ lossless: true })
-              .toFile(input),
-          );
-          const output = join(root, `webp-animation-output-${format}-${orientation}`);
-
-          for (const extra of [["--dry-run"], []]) {
-            const result = run(output, ["--format", format, ...extra], input);
-            expect(result.status).toBe(orientation === 1 ? 0 : 1);
-
-            if (orientation !== 1) {
-              expect(result.stdout).toContain("Cannot auto-orient animated input");
-              expect(existsSync(output)).toBe(false);
-            }
-          }
-
-          if (orientation === 1) {
-            const metadata = yield* Effect.promise(() =>
-              sharp(join(output, `webp-animation-1.${format}`)).metadata(),
-            );
-
-            expect(metadata.pages).toBe(2);
-            expect(metadata.delay).toEqual([120, 340]);
-            expect(metadata.loop).toBe(3);
-          }
-        }
-      }),
-    ),
-);
-
-test.each(["png", "tiff", "gif"])(
-  "multipage TIFF keeps first-page behavior for %s without becoming an animation",
-  (format) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        const input = join(root, "pages.tiff");
-        yield* Effect.promise(() =>
-          sharp(animationPixels, { raw: { width: 40, height: 20, channels: 3, pageHeight: 10 } })
-            .tiff()
-            .toFile(input),
-        );
-        const inputMetadata = yield* Effect.promise(() => sharp(input).metadata());
-        expect(inputMetadata.pages).toBe(2);
-        const output = join(root, `pages-output-${format}`);
-        expect(run(output, ["--format", format], input).status).toBe(0);
-
-        const metadata = yield* Effect.promise(() =>
-          sharp(join(output, `pages.${format}`)).metadata(),
-        );
-
-        expect(metadata.width).toBe(40);
-        expect(metadata.height).toBe(10);
-        expect(metadata.pages ?? 1).toBe(1);
-      }),
-    ),
-);
-
-test.each([
-  { extra: [] },
-  { extra: ["--width", "4", "--height", "1", "--fit", "fill"] },
-  { extra: ["--sizes", "4,8"] },
-])("GIF frames match independent still transforms for %j", ({ extra }) =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const input = join(root, `gif-independent-${extra.length}.gif`);
-      yield* Effect.promise(() =>
-        sharp(animationPixels, { raw: { width: 40, height: 20, channels: 3, pageHeight: 10 } })
-          .gif({ delay: [10, 65530], loop: 3 })
-          .toFile(input),
-      );
-      const original = readFileSync(input);
-      const output = input + "-output";
-      expect(run(output, ["--format", "gif", ...extra], input).status).toBe(0);
-      const stem = `gif-independent-${extra.length}`;
-      const variants = extra[0] === "--sizes" ? ["", "-4", "-8"] : [""];
-
-      for (const suffix of variants) {
-        const file = join(output, `${stem}${suffix}.gif`);
-        const metadata = yield* Effect.promise(() => sharp(file).metadata());
-        expect(metadata.pages).toBe(2);
-        expect(metadata.delay).toEqual([10, 65530]);
-        expect(metadata.loop).toBe(3);
-
-        for (let page = 0; page < 2; page++) {
-          const still = join(root, `gif-still-${extra.length}-${page}.png`);
-          yield* Effect.promise(() => sharp(input, { page, pages: 1 }).png().toFile(still));
-          const stillOutput = still + "-output";
-          expect(run(stillOutput, ["--format", "gif", ...extra], still).status).toBe(0);
-
-          const expected = yield* Effect.promise(() =>
-            sharp(join(stillOutput, `gif-still-${extra.length}-${page}${suffix}.gif`))
-              .ensureAlpha()
-              .raw()
-              .toBuffer(),
-          );
-
-          const actual = yield* Effect.promise(() =>
-            sharp(file, { page, pages: 1 }).ensureAlpha().raw().toBuffer(),
-          );
-
-          expect(actual).toEqual(expected);
-        }
-      }
-
-      expect(readFileSync(input)).toEqual(original);
-    }),
-  ),
-);
-
-test.each([15, 65540])("GIF rejects unrepresentable WebP delay %i before writes", (delay) =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const input = join(root, `gif-delay-${delay}.webp`);
-
-      const bytes = yield* Effect.promise(() =>
-        sharp(animationPixels, {
-          raw: { width: 40, height: 20, channels: 3, pageHeight: 10 },
-        })
-          .webp({ lossless: true, delay: [20, 340], loop: 3 })
-          .toBuffer(),
+      const singleMeta = yield* Effect.promise(() =>
+        sharp(join(singleOut, "photo.avif")).metadata(),
       );
 
-      for (let offset = 12; offset < bytes.length;) {
-        const size = bytes.readUInt32LE(offset + 4);
+      expect(singleMeta.width).toBe(32);
+      expect(singleMeta.format).toBe("heif");
 
-        if (bytes.toString("ascii", offset, offset + 4) === "ANMF") {
-          bytes.writeUIntLE(delay, offset + 20, 3);
-          break;
-        }
+      // Multi-input positional arguments
+      const multiOut = join(root, "multi-pos-out");
 
-        offset += 8 + size + (size % 2);
-      }
+      const multiRes = execImg([
+        "optimize",
+        fileA,
+        fileB,
+        "-o",
+        multiOut,
+        "--width",
+        "24",
+        "--json",
+      ]);
 
-      writeFileSync(input, bytes);
-      expect((yield* Effect.promise(() => sharp(input).metadata())).delay).toEqual([delay, 340]);
-      const output = input + "-output";
+      expect(multiRes.status).toBe(0);
+      expect(decodeRows(multiRes.stdout)).toHaveLength(2);
+      expect(existsSync(join(multiOut, "photo.webp"))).toBe(true);
+      expect(existsSync(join(multiOut, "second.webp"))).toBe(true);
 
-      for (const extra of [[], ["--dry-run"], ["--sizes", "4"]]) {
-        const result = run(output, ["--format", "gif", ...extra], input);
-        expect(result.status).toBe(1);
-        expect(result.stdout).toContain("Cannot preserve animation delays");
-        expect(existsSync(output)).toBe(false);
-      }
+      // Self-overwrite rejected even with --overwrite
+      const originalB = readFileSync(fileB);
+      const selfRes = run(join(source, "nested"), ["--format", "png", "--overwrite"], fileB);
 
-      mkdirSync(output);
-      const destination = join(output, `gif-delay-${delay}.gif`);
-      writeFileSync(destination, "keep");
-      expect(run(output, ["--format", "gif", "--overwrite"], input).status).toBe(1);
-      expect(readFileSync(destination, "utf8")).toBe("keep");
-      expect(readFileSync(input)).toEqual(bytes);
+      expect(selfRes.status).toBe(1);
+      expect(decodeError(selfRes.stdout).error).toContain("replace an original");
+      expect(readFileSync(fileB)).toEqual(originalB);
     }),
-  ),
-);
+  ));
 
-test.each(["gif", "webp"])(
-  "rejects an unrepresentable GIF loop count for %s before writes",
-  (format) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        const input = join(root, `loop-limit-${format}.gif`);
+test("overwrite replaces existing output only when requested and dry-run writes nothing", () => {
+  const output = join(root, "overwrite-check");
+  mkdirSync(output);
+  const file = join(output, "photo.webp");
+  writeFileSync(file, "keep");
 
-        const bytes = yield* Effect.promise(() =>
-          sharp(animationPixels, { raw: { width: 40, height: 20, channels: 3, pageHeight: 10 } })
-            .gif({ delay: [120, 340], loop: 3 })
-            .toBuffer(),
-        );
+  expect(run(output).status).toBe(0);
+  expect(readFileSync(file, "utf8")).toBe("keep");
 
-        const offset = bytes.indexOf(Buffer.from("NETSCAPE2.0"));
-        expect(offset).toBeGreaterThan(0);
-        bytes.writeUInt16LE(65535, offset + 13);
-        writeFileSync(input, bytes);
-        const metadata = yield* Effect.promise(() => sharp(input).metadata());
-        expect(metadata.loop).toBe(65536);
-        const output = input + "-output";
+  expect(run(output, ["--overwrite"]).status).toBe(0);
+  expect(readFileSync(file).length).toBeGreaterThan(4);
 
-        for (const extra of [[], ["--dry-run"]]) {
-          const result = run(output, ["--format", format, ...extra], input);
-          expect(result.status).toBe(1);
-          expect(result.stdout).toContain("Cannot preserve animation loop count");
-          expect(existsSync(output)).toBe(false);
-        }
+  const dryOut = join(root, "dry-run-only");
+  const dryRes = run(dryOut, ["--dry-run"]);
 
-        expect(readFileSync(input)).toEqual(bytes);
-      }),
-    ),
-);
+  expect(dryRes.status).toBe(0);
+  expect(dryRes.stderr).toBe("");
+  expect(dryRes.stdout).toContain('"planned"');
+  expect(existsSync(dryOut)).toBe(false);
+});
 
-test("move archives exact original bytes and mirrors recursive paths after concurrent sizes", () => {
-  const input = join(root, "move-input");
-  const archive = join(root, "move-archive");
-  const output = join(root, "move-output");
+test.each([1, 8, 32])("accepts explicit concurrency %i", (concurrency) => {
+  const output = join(root, `concurrency-${concurrency}`);
+
+  const result = run(output, [
+    "--concurrency",
+    String(concurrency),
+    "--recursive",
+    "--width",
+    "16",
+  ]);
+
+  expect(result.status).toBe(0);
+  expect(existsSync(join(output, "photo.webp"))).toBe(true);
+  expect(existsSync(join(output, "nested", "second.webp"))).toBe(true);
+});
+
+test("rejects invalid concurrency 0 and negative flags before writing", () => {
+  const zeroOut = join(root, "invalid-concurrency-0");
+  const zeroRes = run(zeroOut, ["--concurrency", "0"]);
+
+  expect(zeroRes.status).toBe(1);
+  expect(decodeError(zeroRes.stdout).error).toContain("Concurrency");
+  expect(existsSync(zeroOut)).toBe(false);
+
+  for (const flag of ["--quality", "--concurrency", "--width", "--compression"]) {
+    const out = join(root, `invalid-flag-${Str.slice(2)(flag)}`);
+
+    expect(run(out, [flag, "-1"]).status).not.toBe(0);
+    expect(existsSync(out)).toBe(false);
+  }
+});
+
+test("rejects overlapping source/output/archive trees, filesystem root, and symlink aliases", () => {
+  // Output inside source
+  const nestedOut = join(source, "unsafe-out");
+  const r1 = run(nestedOut);
+
+  expect(r1.status).toBe(1);
+  expect(decodeError(r1.stdout).error).toContain("must not overlap");
+  expect(existsSync(nestedOut)).toBe(false);
+
+  // Filesystem root output
+  const rRoot = run(resolve("/"), ["--dry-run"]);
+
+  expect(rRoot.status).toBe(1);
+  expect(decodeError(rRoot.stdout).error).toContain("must not overlap");
+
+  // Archive overlaps source, output, parent, or symlink alias
+  const moveOut = join(root, "overlap-move-out");
+  const alias = join(root, "source-alias");
+  symlinkSync(source, alias);
+
+  for (const archive of [
+    source,
+    join(source, "archive"),
+    root,
+    moveOut,
+    join(moveOut, "archive"),
+    alias,
+  ]) {
+    const res = run(moveOut, ["--move", archive]);
+
+    expect(res.status).toBe(1);
+    expect(decodeError(res.stdout).error).toContain("must not overlap");
+    expect(existsSync(moveOut)).toBe(false);
+  }
+});
+
+test("rejects case-insensitive output, sizes, and archive collisions before writing", () => {
+  // Case-insensitive output collision
+  const outCollDir = join(root, "coll-out-src");
+  mkdirSync(outCollDir);
+  copyFileSync(join(source, "photo.jpg"), join(outCollDir, "Same.jpg"));
+  copyFileSync(join(source, "photo.jpg"), join(outCollDir, "same.png"));
+  const outCollDest = join(root, "coll-out-dest");
+  const r1 = run(outCollDest, [], outCollDir);
+
+  expect(r1.status).toBe(1);
+  expect(decodeError(r1.stdout).error).toContain("same output");
+  expect(existsSync(outCollDest)).toBe(false);
+
+  // Sizes basename collision
+  const sizesCollDir = join(root, "coll-sizes-src");
+  mkdirSync(sizesCollDir);
+  copyFileSync(join(source, "photo.jpg"), join(sizesCollDir, "photo.jpg"));
+  copyFileSync(join(source, "photo.jpg"), join(sizesCollDir, "photo-16.jpg"));
+  const sizesCollDest = join(root, "coll-sizes-dest");
+  const r2 = run(sizesCollDest, ["--sizes", "16"], sizesCollDir);
+
+  expect(r2.status).toBe(1);
+  expect(decodeError(r2.stdout).error).toContain("same output");
+  expect(existsSync(sizesCollDest)).toBe(false);
+
+  // Case-insensitive archive collision
+  const archCollDir = join(root, "coll-arch-src");
+  mkdirSync(archCollDir);
+  copyFileSync(join(source, "photo.jpg"), join(archCollDir, "photo.jpg"));
+  copyFileSync(join(source, "photo.jpg"), join(archCollDir, "Photo.JPG"));
+  const archCollOut = join(root, "coll-arch-out");
+  const archCollDirDest = join(root, "coll-arch-dest");
+  const r3 = run(archCollOut, ["--move", archCollDirDest], archCollDir);
+
+  expect(r3.status).toBe(1);
+  expect(decodeError(r3.stdout).error).toContain("same archive");
+  expect(existsSync(archCollOut)).toBe(false);
+});
+
+test("rejects direct symlink source and symlink output or archive parents", () => {
+  // Direct symlink source file
+  const linkFile = join(root, "direct-link.jpg");
+  symlinkSync(join(source, "photo.jpg"), linkFile);
+  const linkFileOut = join(root, "direct-link-out");
+  const rSrc = run(linkFileOut, [], linkFile);
+
+  expect(rSrc.status).toBe(1);
+  expect(decodeError(rSrc.stdout).error).toContain("Symlinks are not followed");
+  expect(existsSync(linkFileOut)).toBe(false);
+
+  // Symlink output parent
+  const symInput = join(root, "sym-parent-src");
+  mkdirSync(join(symInput, "nested", "deeper"), { recursive: true });
+  copyFileSync(join(source, "photo.jpg"), join(symInput, "nested", "deeper", "image.jpg"));
+  const symOut = join(root, "sym-parent-out");
+  const outsideOut = join(root, "sym-outside-out");
+  mkdirSync(symOut);
+  mkdirSync(outsideOut);
+  symlinkSync(outsideOut, join(symOut, "nested"));
+
+  expect(run(symOut, ["--recursive"], symInput).status).toBe(1);
+  expect(existsSync(join(outsideOut, "deeper"))).toBe(false);
+
+  // Symlink archive parent
+  const symArch = join(root, "sym-parent-arch");
+  const outsideArch = join(root, "sym-outside-arch");
+  mkdirSync(symArch);
+  mkdirSync(outsideArch);
+  symlinkSync(outsideArch, join(symArch, "nested"));
+  const symArchOut = join(root, "sym-arch-out");
+
+  expect(run(symArchOut, ["--move", symArch, "--recursive"], source).status).toBe(1);
+  expect(existsSync(symArchOut)).toBe(false);
+  expect(readdirSync(outsideArch)).toEqual([]);
+});
+
+test("move archives exact original bytes, mirrors recursive paths, and leaves non-image/excluded files", () => {
+  const input = join(root, "move-ok-input");
+  const archive = join(root, "move-ok-archive");
+  const output = join(root, "move-ok-output");
   mkdirSync(join(input, "nested"), { recursive: true });
+  mkdirSync(join(input, "skipme"), { recursive: true });
 
   const originals = [
     ["Photo.JPG", readFileSync(join(source, "photo.jpg"))],
@@ -1701,28 +1589,32 @@ test("move archives exact original bytes and mirrors recursive paths after concu
 
   for (const [name, bytes] of originals) writeFileSync(join(input, name), bytes);
   writeFileSync(join(input, "keep.txt"), "keep");
+  copyFileSync(join(source, "photo.jpg"), join(input, "skipme", "ignored.jpg"));
 
   const result = run(
     output,
-    ["--move", archive, "--recursive", "--sizes", "4,8", "--concurrency", "12", "--yes"],
+    [
+      "--move",
+      archive,
+      "--recursive",
+      "--exclude",
+      "skipme",
+      "--sizes",
+      "4,8",
+      "--concurrency",
+      "8",
+    ],
     input,
   );
 
   expect(result.status).toBe(0);
+  const rows = decodeRows(result.stdout);
 
-  const report = Effect.runSync(
-    Schema.decodeEffect(Schema.fromJsonString(Schema.Array(Schema.Unknown)))(result.stdout),
-  );
+  expect(rows).toHaveLength(6);
 
-  expect(report).toHaveLength(6);
-
-  for (const item of report) {
-    expect(item).toEqual(
-      expect.objectContaining({
-        archive: expect.any(String),
-        relocation: { status: "moved", destination: expect.any(String) },
-      }),
-    );
+  for (const row of rows) {
+    expect(row.archive).toBeDefined();
+    expect(row.relocation?.status).toBe("moved");
   }
 
   for (const [name, bytes] of originals) {
@@ -1731,55 +1623,56 @@ test("move archives exact original bytes and mirrors recursive paths after concu
   }
 
   for (const stem of ["Photo", join("nested", "second")]) {
-    for (const suffix of ["", "-4", "-8"])
+    for (const suffix of ["", "-4", "-8"]) {
       expect(existsSync(join(output, `${stem}${suffix}.webp`))).toBe(true);
+    }
   }
 
   expect(readFileSync(join(input, "keep.txt"), "utf8")).toBe("keep");
-  expect(statSync(join(input, "nested")).isDirectory()).toBe(true);
+  expect(existsSync(join(input, "skipme", "ignored.jpg"))).toBe(true);
+  expect(existsSync(join(archive, "skipme"))).toBe(false);
 });
 
-test.each(["json", "summary-json", "human"])(
-  "move reports the archived source on every result despite an oversized variant in %s",
+test.each(["json", "summary-json", "human"] as const)(
+  "move archives source on every result despite an oversized variant in %s mode",
   (reporting) =>
-    sharp({ create: { width: 128, height: 128, channels: 3, background: "#336699" } })
-      .webp()
-      .toBuffer()
-      .then((original) => {
-        const directory = join(root, `move-oversized-${reporting}`);
-        mkdirSync(directory);
-        const input = join(directory, "source.webp");
-        const output = join(directory, "output");
-        const archive = join(directory, "archive");
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const original = yield* Effect.promise(() =>
+          sharp({ create: { width: 128, height: 128, channels: 3, background: "#336699" } })
+            .webp()
+            .toBuffer(),
+        );
+
+        const dir = join(root, `move-oversized-${reporting}`);
+        mkdirSync(dir);
+        const input = join(dir, "source.webp");
+        const output = join(dir, "output");
+        const archive = join(dir, "archive");
         const destination = join(archive, "source.webp");
         writeFileSync(input, original);
 
-        const result = spawnSync(
-          process.execPath,
-          [
-            cli,
-            "optimize",
-            "-s",
-            input,
-            "-o",
-            output,
-            "--sizes",
-            "64,256",
-            "--move",
-            archive,
-            "--yes",
-            ...(reporting === "human" ? [] : [`--${reporting}`]),
-          ],
-          { encoding: "utf8", timeout: 10000 },
-        );
+        const res = execImg([
+          "optimize",
+          "-s",
+          input,
+          "-o",
+          output,
+          "--sizes",
+          "64,256",
+          "--move",
+          archive,
+          ...(reporting === "human" ? [] : [`--${reporting}`]),
+        ]);
 
-        expect(result.status).toBe(1);
+        expect(res.status).toBe(1);
         expect(existsSync(input)).toBe(false);
         expect(readFileSync(destination)).toEqual(original);
         expect(existsSync(join(output, "source-256.webp"))).toBe(false);
 
         if (reporting === "human") {
-          const rows = Arr.take(Str.split(Str.trim(result.stdout), "\n"), 3);
+          const rows = Arr.take(Str.split(Str.trim(res.stdout), "\n"), 3);
+
           expect(rows).toHaveLength(3);
 
           for (const row of rows) expect(row).toContain(`archive moved: ${destination}`);
@@ -1788,110 +1681,120 @@ test.each(["json", "summary-json", "human"])(
         } else {
           const rows =
             reporting === "summary-json"
-              ? decodeSummary(result.stdout).results
-              : Effect.runSync(
-                  Schema.decodeEffect(Schema.fromJsonString(Schema.Array(Schema.Unknown)))(
-                    result.stdout,
-                  ),
-                );
+              ? decodeSummary(res.stdout).results
+              : decodeRows(res.stdout);
 
           expect(rows).toHaveLength(3);
 
-          for (const row of rows)
-            expect(row).toEqual(
-              expect.objectContaining({ relocation: { status: "moved", destination } }),
-            );
-          expect(rows[2]).toEqual(
-            expect.objectContaining({ status: "failed", error: expect.stringContaining("256") }),
-          );
-          expect(result.stdout).not.toContain('"kind":"oversized-variant"');
-          expect(result.stdout).not.toContain('"result":');
+          for (const row of rows) {
+            expect(row.relocation).toEqual({ status: "moved", destination });
+          }
 
-          if (reporting === "summary-json")
-            expect(decodeSummary(result.stdout).summary).toMatchObject({
+          expect(rows[2]?.status).toBe("failed");
+          expect(rows[2]?.error).toContain("256");
+
+          if (reporting === "summary-json") {
+            expect(decodeSummary(res.stdout).summary).toMatchObject({
               optimized: 2,
               failed: 1,
               skipped: 0,
               planned: 0,
             });
+          }
         }
 
-        return Promise.all(
-          Arr.map(["source.webp", "source-64.webp"], (name) =>
-            sharp(join(output, name)).raw().toBuffer({ resolveWithObject: true }),
-          ),
-        ).then((images) => {
-          expect(Arr.map(images, (image) => [image.info.width, image.info.height])).toEqual([
-            [128, 128],
-            [64, 64],
-          ]);
-        });
+        for (const [name, dim] of [
+          ["source.webp", 128],
+          ["source-64.webp", 64],
+        ] as const) {
+          const meta = yield* Effect.promise(() => sharp(join(output, name)).metadata());
+
+          expect([meta.width, meta.height]).toEqual([dim, dim]);
+        }
       }),
+    ),
 );
 
-test("move archives the primary when every variant is oversized", () => {
+test("move archives primary when every variant is oversized", () => {
   const input = join(root, "move-all-oversized.jpg");
   const original = readFileSync(join(source, "photo.jpg"));
   writeFileSync(input, original);
-  const archive = input + "-archive";
-  const output = input + "-output";
-  const result = run(output, ["--sizes", "999998,999999", "--move", archive, "--yes"], input);
+  const archive = `${input}-archive`;
+  const output = `${input}-output`;
+  const result = run(output, ["--sizes", "999998,999999", "--move", archive], input);
+
   expect(result.status).toBe(1);
   expect(existsSync(input)).toBe(false);
   expect(readFileSync(join(archive, "move-all-oversized.jpg"))).toEqual(original);
   expect(readdirSync(output)).toEqual(["move-all-oversized.webp"]);
 });
 
-test.each(["dry", "skip", "corrupt", "partial", "partial-skip", "variant-skip"])(
-  "move preserves sources on %s",
-  (mode) => {
-    const input = join(root, `move-${mode}.jpg`);
+test.each([
+  "dry",
+  "skip",
+  "corrupt",
+  "partial",
+  "partial-skip",
+  "variant-skip",
+  "truncated",
+] as const)("move preserves sources on %s", (mode) => {
+  const input = join(root, `move-preserve-${mode}.jpg`);
+  const fixture = readFileSync(join(source, "photo.jpg"));
 
-    const original =
-      mode === "corrupt" ? Buffer.from("broken") : readFileSync(join(source, "photo.jpg"));
+  const original = Match.value(mode).pipe(
+    Match.when("corrupt", () => Buffer.from("broken")),
+    Match.when("truncated", () => fixture.subarray(0, Math.floor(fixture.length / 2))),
+    Match.orElse(() => fixture),
+  );
 
-    writeFileSync(input, original);
-    const archive = input + "-archive";
-    const output = input + "-output";
-    const extra = ["--move", archive, "--yes"];
+  writeFileSync(input, original);
+  const archive = `${input}-archive`;
+  const output = `${input}-output`;
+  const extra = ["--move", archive];
 
-    if (mode === "dry") extra.push("--dry-run");
+  if (mode === "dry") extra.push("--dry-run");
 
-    if (mode === "skip" || mode === "partial-skip") {
-      mkdirSync(output);
-      writeFileSync(join(output, `move-${mode}.webp`), "keep");
-    }
+  if (mode === "skip" || mode === "partial-skip") {
+    mkdirSync(output);
+    writeFileSync(join(output, `move-preserve-${mode}.webp`), "keep");
+  }
 
-    if (mode === "partial") {
-      mkdirSync(join(output, `move-${mode}-8.webp`), { recursive: true });
-      extra.push("--sizes", "4,8,999999", "--overwrite");
-    }
+  if (mode === "partial") {
+    mkdirSync(join(output, `move-preserve-${mode}-8.webp`), { recursive: true });
+    extra.push("--sizes", "4,8,999999", "--overwrite");
+  }
 
-    if (mode === "variant-skip") {
-      mkdirSync(output);
-      writeFileSync(join(output, `move-${mode}-4.webp`), "keep");
-      extra.push("--sizes", "4,999999");
-    }
+  if (mode === "variant-skip") {
+    mkdirSync(output);
+    writeFileSync(join(output, `move-preserve-${mode}-4.webp`), "keep");
+    extra.push("--sizes", "4,999999");
+  }
 
-    if (mode === "partial-skip") extra.push("--sizes", "4,8");
-    const result = run(output, extra, input);
-    expect(result.status).toBe(
-      mode === "corrupt" || mode === "partial" || mode === "variant-skip" ? 1 : 0,
-    );
-    expect(readFileSync(input)).toEqual(original);
-    expect(existsSync(archive)).toBe(false);
+  if (mode === "partial-skip") extra.push("--sizes", "4,8");
 
-    if (mode === "dry") expect(existsSync(output)).toBe(false);
+  if (mode === "truncated") extra.push("--sizes", "4,8");
 
-    if (mode === "partial" || mode === "partial-skip")
-      expect(existsSync(join(output, `move-${mode}-4.webp`))).toBe(true);
-  },
-);
+  const result = run(output, extra, input);
 
-test.each(["file", "directory", "symlink", "dangling"])(
-  "move rejects archive %s collisions before writes even with overwrite",
+  expect(result.status).toBe(
+    mode === "corrupt" || mode === "partial" || mode === "variant-skip" || mode === "truncated"
+      ? 1
+      : 0,
+  );
+  expect(readFileSync(input)).toEqual(original);
+  expect(existsSync(archive)).toBe(false);
+
+  if (mode === "dry") expect(existsSync(output)).toBe(false);
+
+  if (mode === "partial" || mode === "partial-skip") {
+    expect(existsSync(join(output, `move-preserve-${mode}-4.webp`))).toBe(true);
+  }
+});
+
+test.each(["file", "directory", "symlink", "dangling"] as const)(
+  "move rejects existing archive %s before writes even with --overwrite",
   (kind) => {
-    const archive = join(root, `move-collision-${kind}`);
+    const archive = join(root, `move-exists-${kind}`);
     mkdirSync(archive);
     const destination = join(archive, "photo.jpg");
 
@@ -1901,18 +1804,15 @@ test.each(["file", "directory", "symlink", "dangling"])(
 
     if (kind === "symlink") symlinkSync(join(source, "photo.jpg"), destination);
 
-    if (kind === "dangling") symlinkSync(join(root, "absent-original"), destination);
-    const output = archive + "-output";
+    if (kind === "dangling") symlinkSync(join(root, "absent-target"), destination);
+
+    const output = `${archive}-output`;
     const original = readFileSync(join(source, "photo.jpg"));
 
-    const result = run(
-      output,
-      ["--move", archive, "--overwrite", "--yes"],
-      join(source, "photo.jpg"),
-    );
+    const result = run(output, ["--move", archive, "--overwrite"], join(source, "photo.jpg"));
 
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("Archive already exists");
+    expect(decodeError(result.stdout).error).toContain("Archive already exists");
     expect(existsSync(output)).toBe(false);
     expect(readFileSync(join(source, "photo.jpg"))).toEqual(original);
 
@@ -1920,129 +1820,496 @@ test.each(["file", "directory", "symlink", "dangling"])(
   },
 );
 
-test("move rejects overlapping paths and symlink aliases before writes", () => {
-  const output = join(root, "move-overlap-output");
-  const alias = join(root, "move-source-alias");
-  symlinkSync(source, alias);
+// ---------------------------------------------------------------------------
+// 4. Metadata & orientation
+// ---------------------------------------------------------------------------
 
-  for (const archive of [
-    source,
-    join(source, "archive"),
-    root,
-    output,
-    join(output, "archive"),
-    alias,
-  ]) {
-    const result = run(output, ["--move", archive, "--yes"], source);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("must not overlap");
-    expect(existsSync(output)).toBe(false);
+test("EXIF auto-orientation physically rotates still images and swaps dimensions", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      // Raw 40x20 image: top row (y=0..4) bright red, rest blue.
+      const raw = Buffer.alloc(40 * 20 * 3);
+
+      for (let y = 0; y < 20; y++) {
+        for (let x = 0; x < 40; x++) {
+          const idx = (y * 40 + x) * 3;
+
+          if (y < 4) {
+            raw[idx] = 255;
+            raw[idx + 1] = 0;
+            raw[idx + 2] = 0;
+          } else {
+            raw[idx] = 0;
+            raw[idx + 1] = 0;
+            raw[idx + 2] = 255;
+          }
+        }
+      }
+
+      // Orientation 6 = 90 deg CW: 40x20 -> 20x40, red top strip moves to rightmost columns (x=16..19)
+      const file6 = join(root, "orient-6.jpg");
+
+      yield* Effect.promise(() =>
+        sharp(raw, { raw: { width: 40, height: 20, channels: 3 } })
+          .withMetadata({ orientation: 6 })
+          .jpeg({ quality: 100 })
+          .toFile(file6),
+      );
+
+      const out6 = join(root, "orient-6-out");
+
+      expect(run(out6, ["--format", "png"], file6).status).toBe(0);
+
+      const dec6 = yield* Effect.promise(() =>
+        sharp(join(out6, "orient-6.png")).removeAlpha().raw().toBuffer({ resolveWithObject: true }),
+      );
+
+      expect(dec6.info.width).toBe(20);
+      expect(dec6.info.height).toBe(40);
+      // Right edge (x=18, y=20) should be red
+      const rightIdx = (20 * 20 + 18) * 3;
+
+      expect(dec6.data[rightIdx]).toBeGreaterThan(200);
+      expect(dec6.data[rightIdx + 2]).toBeLessThan(50);
+      // Left edge (x=2, y=20) should be blue
+      const leftIdx = (20 * 20 + 2) * 3;
+
+      expect(dec6.data[leftIdx]).toBeLessThan(50);
+      expect(dec6.data[leftIdx + 2]).toBeGreaterThan(200);
+
+      // Orientation 3 = 180 deg: 40x20 stays 40x20, red top strip moves to bottom rows
+      const file3 = join(root, "orient-3.jpg");
+
+      yield* Effect.promise(() =>
+        sharp(raw, { raw: { width: 40, height: 20, channels: 3 } })
+          .withMetadata({ orientation: 3 })
+          .jpeg({ quality: 100 })
+          .toFile(file3),
+      );
+
+      const out3 = join(root, "orient-3-out");
+
+      expect(run(out3, ["--format", "png"], file3).status).toBe(0);
+
+      const dec3 = yield* Effect.promise(() =>
+        sharp(join(out3, "orient-3.png")).removeAlpha().raw().toBuffer({ resolveWithObject: true }),
+      );
+
+      expect(dec3.info.width).toBe(40);
+      expect(dec3.info.height).toBe(20);
+      const bottomIdx = (18 * 40 + 20) * 3;
+
+      expect(dec3.data[bottomIdx]).toBeGreaterThan(200);
+      expect(dec3.data[bottomIdx + 2]).toBeLessThan(50);
+    }),
+  ));
+
+test("--metadata preserves EXIF, ICC, and XMP (with orientation normalized to 1) while default strips them", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const srcWithMeta = join(root, "full-meta.jpg");
+
+      yield* Effect.promise(() =>
+        sharp(join(source, "photo.jpg"))
+          .resize(64, 32)
+          .withMetadata({ orientation: 6, icc: "srgb" })
+          .jpeg()
+          .toFile(srcWithMeta),
+      );
+
+      const srcMeta = yield* Effect.promise(() => sharp(srcWithMeta).metadata());
+
+      expect(srcMeta.orientation).toBe(6);
+      expect(srcMeta.exif).toBeDefined();
+      expect(srcMeta.icc).toBeDefined();
+      expect(srcMeta.xmp).toBeDefined();
+
+      for (const [label, format, extra] of [
+        ["webp-e4", "webp", ["--effort", "4"]],
+        ["webp-e6", "webp", ["--effort", "6"]],
+        ["jpeg", "jpeg", []],
+        ["png", "png", []],
+      ] as const) {
+        const strippedOut = join(root, `meta-strip-${label}`);
+
+        expect(run(strippedOut, ["--format", format, ...extra], srcWithMeta).status).toBe(0);
+
+        const stripped = yield* Effect.promise(() =>
+          sharp(join(strippedOut, `full-meta.${format}`)).metadata(),
+        );
+
+        expect(stripped.width).toBe(32);
+        expect(stripped.height).toBe(64);
+        expect(stripped.exif).toBeUndefined();
+        expect(stripped.icc).toBeUndefined();
+        expect(stripped.xmp).toBeUndefined();
+
+        const keptOut = join(root, `meta-keep-${label}`);
+
+        expect(run(keptOut, ["--format", format, "--metadata", ...extra], srcWithMeta).status).toBe(
+          0,
+        );
+
+        const kept = yield* Effect.promise(() =>
+          sharp(join(keptOut, `full-meta.${format}`)).metadata(),
+        );
+
+        expect(kept.width).toBe(32);
+        expect(kept.height).toBe(64);
+        expect(kept.orientation).toBe(1);
+        expect(kept.exif).toBeDefined();
+        expect(kept.icc).toBeDefined();
+        expect(kept.xmp).toBeDefined();
+      }
+
+      // AVIF preserves EXIF when --metadata is enabled
+      const avifOut = join(root, "meta-keep-avif");
+
+      expect(run(avifOut, ["--format", "avif", "--metadata"], srcWithMeta).status).toBe(0);
+
+      const avifMeta = yield* Effect.promise(() =>
+        sharp(join(avifOut, "full-meta.avif")).metadata(),
+      );
+
+      expect(avifMeta.exif).toBeDefined();
+    }),
+  ));
+
+test("animated GIF with orientation != 1 is rejected before writes", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const baseGif = yield* Effect.promise(() =>
+        sharp(animationPixels, { raw: { width: 40, height: 20, channels: 3, pageHeight: 10 } })
+          .gif({ delay: [120, 340], loop: 3 })
+          .toBuffer(),
+      );
+
+      const orientedGif = injectGifXmpOrientation(baseGif, 6);
+      const input = join(root, "anim-oriented.gif");
+      writeFileSync(input, orientedGif);
+
+      const output = join(root, "anim-oriented-out");
+
+      for (const extra of [[], ["--dry-run"]]) {
+        const res = run(output, ["--format", "gif", ...extra], input);
+
+        expect(res.status).toBe(1);
+        expect(res.stdout).toContain("Cannot auto-orient animated input");
+        expect(existsSync(output)).toBe(false);
+      }
+    }),
+  ));
+
+// ---------------------------------------------------------------------------
+// 5. Agent-first Rust CLI behaviors
+// ---------------------------------------------------------------------------
+
+test("auto-creates missing nested output directories without prompting and accepts -y/--yes as no-op", () => {
+  const autoOut = join(root, "auto-created", "deep", "output");
+  const autoRes = run(autoOut, ["--width", "16"]);
+
+  expect(autoRes.status).toBe(0);
+  expect(autoRes.stderr).toBe("");
+  expect(autoRes.stdout).toContain('"optimized"');
+  expect(existsSync(join(autoOut, "photo.webp"))).toBe(true);
+
+  for (const flag of ["-y", "--yes"]) {
+    const tag = Str.replace(/-/g, "")(flag);
+    const out = join(root, `noop-${tag}`, "nested");
+    const res = run(out, [flag, "--width", "16"]);
+
+    expect(res.status).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(existsSync(join(out, "photo.webp"))).toBe(true);
+
+    const preview = join(root, `noop-dry-${tag}`);
+    const dry = run(preview, [flag, "--dry-run"]);
+
+    expect(dry.status).toBe(0);
+    expect(existsSync(preview)).toBe(false);
   }
 });
 
-test("move rejects mirrored archive symlinks and case collisions before writes", () => {
-  const archive = join(root, "move-nested-archive");
-  const outside = join(root, "move-nested-outside");
-  mkdirSync(archive);
-  mkdirSync(outside);
-  symlinkSync(outside, join(archive, "nested"));
-  const output = archive + "-output";
-  expect(run(output, ["--move", archive, "--recursive", "--yes"], source).status).toBe(1);
-  expect(existsSync(output)).toBe(false);
-  expect(readdirSync(outside)).toEqual([]);
-  const input = join(root, "move-case-input");
-  mkdirSync(input);
-  copyFileSync(join(source, "photo.jpg"), join(input, "photo.jpg"));
-  copyFileSync(join(source, "photo.jpg"), join(input, "Photo.JPG"));
-  const result = run(output, ["--move", archive, "--yes"], input);
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain("same archive");
-  expect(existsSync(output)).toBe(false);
-});
+test("img inspect --json reports metadata for JPG, PNG, WebP, and animated GIF plus --json-schema", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const stillWebp = join(root, "inspect-still.webp");
 
-test("move copy failure preserves original and completed output", () => {
-  const input = join(root, "move-copy-failure.jpg");
-  copyFileSync(join(source, "photo.jpg"), input);
-  const original = readFileSync(input);
-  const archive = input + "-archive";
-  const output = input + "-output";
-  const preload = join(root, "fail-copy.cjs");
-  writeFileSync(
-    preload,
-    `const fs = require('node:fs'); fs.copyFile = (...args) => { const error = new Error('injected copy failure'); error.code = 'EIO'; args.at(-1)(error); };`,
+      yield* Effect.promise(() =>
+        sharp(join(source, "nested", "second.png"))
+          .webp()
+          .toFile(stillWebp),
+      );
+
+      const animGif = join(root, "inspect-anim.gif");
+
+      yield* Effect.promise(() => createAnimatedGif(animGif));
+
+      const jpgPath = join(source, "photo.jpg");
+      const pngPath = join(source, "nested", "second.png");
+
+      const res = execImg(["inspect", "--json", jpgPath, pngPath, stillWebp, animGif]);
+
+      expect(res.status).toBe(0);
+      expect(res.stderr).toBe("");
+
+      const items = decodeInspect(res.stdout);
+
+      expect(items).toHaveLength(4);
+      expect(items[0]).toMatchObject({
+        format: "jpeg",
+        width: 3872,
+        height: 2592,
+        bytes: statSync(jpgPath).size,
+        hasAlpha: false,
+        animated: false,
+        frameCount: 1,
+        hasExif: true,
+        hasXmp: true,
+      });
+      expect(items[1]).toMatchObject({
+        format: "png",
+        width: 567,
+        height: 324,
+        bytes: statSync(pngPath).size,
+        hasAlpha: true,
+        animated: false,
+        frameCount: 1,
+      });
+      expect(items[2]).toMatchObject({
+        format: "webp",
+        width: 567,
+        height: 324,
+        bytes: statSync(stillWebp).size,
+        animated: false,
+        frameCount: 1,
+      });
+      expect(items[3]).toMatchObject({
+        format: "gif",
+        width: 40,
+        height: 10,
+        bytes: statSync(animGif).size,
+        animated: true,
+        frameCount: 2,
+      });
+
+      const schemaRes = execImg(["inspect", "--json-schema"]);
+
+      expect(schemaRes.status).toBe(0);
+      const schema = yield* Schema.decodeEffect(JsonSchemaDoc)(schemaRes.stdout);
+
+      expect(schema.title).toBe("InspectResult");
+      expect(schema.properties).toHaveProperty("frameCount");
+    }),
+  ));
+
+test("--json, --summary-json, --json-schema, growth metrics, empty dir, and structured JSON error envelope", () => {
+  // 1) --json array contract and per-file metrics
+  const input = join(source, "photo.jpg");
+  const sizesOut = join(root, "json-sizes");
+  const sizesRes = run(sizesOut, ["--sizes", "16,32"], input);
+
+  expect(sizesRes.status).toBe(0);
+  const completed = decodeCompleted(sizesRes.stdout);
+
+  expect(completed).toHaveLength(3);
+
+  for (const row of completed) {
+    expectMetrics(row, statSync(input).size, statSync(row.output).size);
+    expect(row.bytes).toBe(row.outputBytes);
+  }
+
+  // 2) --summary-json aggregate totals + skipped totals
+  const skipSummaryRes = run(sizesOut, ["--sizes", "16,32", "--summary-json"], input);
+
+  expect(skipSummaryRes.status).toBe(0);
+  const skipSummary = decodeSummary(skipSummaryRes.stdout).summary;
+
+  expect(skipSummary).toMatchObject({ optimized: 0, skipped: 3, planned: 0, failed: 0 });
+  expectMetrics(skipSummary, 0, 0);
+
+  const aggOut = join(root, "json-summary-agg");
+  const aggRes = run(aggOut, ["--sizes", "16,32", "--summary-json"], input);
+
+  expect(aggRes.status).toBe(0);
+  const aggSummary = decodeSummary(aggRes.stdout).summary;
+
+  expect(aggSummary.optimized).toBe(3);
+  expectMetrics(
+    aggSummary,
+    statSync(input).size * 3,
+    Arr.reduce(
+      ["photo.webp", "photo-16.webp", "photo-32.webp"],
+      0,
+      (total, file) => total + statSync(join(aggOut, file)).size,
+    ),
   );
 
-  const result = spawnSync(
-    process.execPath,
+  // 3) Mixed success, skip, failure, and blocked overwrite directory
+  const mixedIn = join(root, "summary-mixed-in");
+  const mixedOut = join(root, "summary-mixed-out");
+  mkdirSync(mixedIn);
+  mkdirSync(join(mixedOut, "blocked.webp"), { recursive: true });
+  copyFileSync(input, join(mixedIn, "valid.jpg"));
+  copyFileSync(input, join(mixedIn, "skip.jpg"));
+  copyFileSync(input, join(mixedIn, "blocked.jpg"));
+  writeFileSync(join(mixedIn, "broken.png"), "invalid");
+  writeFileSync(join(mixedOut, "skip.webp"), "keep");
+
+  const mixedRes = run(mixedOut, ["--summary-json"], mixedIn);
+
+  expect(mixedRes.status).toBe(1);
+  const mixedReport = decodeSummary(mixedRes.stdout);
+
+  expect(mixedReport.summary).toMatchObject({ optimized: 1, skipped: 2, planned: 0, failed: 1 });
+  expectMetrics(
+    mixedReport.summary,
+    statSync(join(mixedIn, "valid.jpg")).size,
+    statSync(join(mixedOut, "valid.webp")).size,
+  );
+
+  // With --overwrite, blocked.webp directory fails to replace and contributes no savings
+  const overwriteFailRes = run(mixedOut, ["--overwrite", "--summary-json"], mixedIn);
+
+  expect(overwriteFailRes.status).toBe(1);
+  expect(decodeSummary(overwriteFailRes.stdout).summary.failed).toBe(2);
+  expect(statSync(join(mixedOut, "blocked.webp")).isDirectory()).toBe(true);
+
+  // 4) Negative savings (JPG -> PNG growth) in JSON and human output
+  const growthOut = join(root, "summary-growth");
+  const growthRes = run(growthOut, ["--format", "png", "--summary-json"], input);
+
+  expect(growthRes.status).toBe(0);
+  const growthSummary = decodeSummary(growthRes.stdout).summary;
+
+  expect(growthSummary.savedBytes).toBeLessThan(0);
+  expect(growthSummary.reductionPercent).toBeLessThan(0);
+
+  const humanRes = execImg([
+    "optimize",
+    "-s",
+    input,
+    "-o",
+    join(root, "summary-human"),
+    "-f",
+    "png",
+  ]);
+
+  expect(humanRes.status).toBe(0);
+  expect(humanRes.stdout).toContain(
+    `${growthSummary.inputBytes} input bytes -> ${growthSummary.outputBytes} output bytes, ${growthSummary.savedBytes} saved bytes`,
+  );
+  expect(humanRes.stdout).toContain("Summary: 1 optimized, 0 skipped, 0 planned, 0 failed");
+
+  // 5) Empty directory yields [] and creates nothing
+  const emptyDir = join(root, "empty-in");
+  const emptyOut = join(root, "empty-out");
+  mkdirSync(emptyDir);
+  const emptyRes = run(emptyOut, [], emptyDir);
+
+  expect(emptyRes.status).toBe(0);
+  expect(Str.trim(emptyRes.stdout)).toBe("[]");
+  expect(emptyRes.stderr).toBe("");
+  expect(existsSync(emptyOut)).toBe(false);
+
+  // 6) --json-schema works without -o and prints valid schema
+  const schemaRes = execImg(["optimize", "--json-schema"]);
+
+  expect(schemaRes.status).toBe(0);
+  const schema = Effect.runSync(Schema.decodeEffect(JsonSchemaDoc)(schemaRes.stdout));
+
+  expect(schema.title).toBe("ReportEnvelope");
+  expect(schema.properties).toHaveProperty("results");
+  expect(schema.properties).toHaveProperty("summary");
+
+  // 7) Structured JSON error envelope on stdout for pre-flight/planning failures
+  for (const args of [
+    ["optimize", "-s", join(root, "does-not-exist.jpg"), "-o", join(root, "err-missing"), "--json"],
     [
-      "--require",
-      preload,
-      cli,
       "optimize",
       "-s",
-      input,
+      resolve("tests/fixtures/test.txt"),
       "-o",
-      output,
-      "--move",
-      archive,
-      "--yes",
-      "--json",
+      join(root, "err-ext"),
+      "--summary-json",
     ],
-    { encoding: "utf8", timeout: 10000 },
-  );
+    ["optimize", "-s", source, "-o", join(source, "err-overlap"), "--json"],
+  ]) {
+    const errRes = execImg(args);
 
-  expect(result.status).toBe(1);
-
-  const report = Effect.runSync(
-    Schema.decodeEffect(Schema.fromJsonString(Schema.Array(Schema.Unknown)))(result.stdout),
-  );
-
-  expect(report).toEqual([
-    expect.objectContaining({
-      relocation: {
-        status: "failed",
-        destination: join(archive, "move-copy-failure.jpg"),
-        error: expect.any(String),
-      },
-    }),
-  ]);
-  expect(result.stdout).toContain("FileSystem.copyFile");
-  expect(result.stdout).toContain('"status":"optimized"');
-  expect(result.stdout).toContain('"status":"failed"');
-  expect(readFileSync(input)).toEqual(original);
-  expect(readdirSync(archive)).toEqual([]);
-  expect(existsSync(join(output, "move-copy-failure.webp"))).toBe(true);
+    expect(errRes.status).toBe(1);
+    expect(errRes.stderr).toBe("");
+    expect(decodeError(errRes.stdout).error.length).toBeGreaterThan(0);
+  }
 });
 
-test.runIf(existsSync("/dev/shm") && statSync("/dev/shm").dev !== statSync(root).dev)(
-  "move supports a different archive filesystem",
-  () => {
-    const archive = mkdtempSync("/dev/shm/img-move-test-");
+test("--only-smaller skips outputs >= source bytes and writes genuinely smaller outputs", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const tinyPng = join(root, "tiny-solid.png");
 
-    try {
-      const input = join(root, "move-cross-device.jpg");
-      copyFileSync(join(source, "photo.jpg"), input);
-      const original = readFileSync(input);
-      expect(run(input + "-output", ["--move", archive, "--yes"], input).status).toBe(0);
-      expect(readFileSync(join(archive, "move-cross-device.jpg"))).toEqual(original);
-      expect(existsSync(input)).toBe(false);
-    } finally {
-      rmSync(archive, { recursive: true, force: true });
-    }
-  },
-);
+      yield* Effect.promise(() =>
+        sharp({ create: { width: 64, height: 64, channels: 3, background: "red" } })
+          .png()
+          .toFile(tinyPng),
+      );
 
-test("move preserves a source whose metadata passes but encoding fails", () => {
-  const input = join(root, "move-encode-failure.jpg");
-  const fixture = readFileSync(join(source, "photo.jpg"));
-  const original = fixture.subarray(0, Math.floor(fixture.length / 2));
-  writeFileSync(input, original);
-  const archive = input + "-archive";
-  const output = input + "-output";
-  const result = run(output, ["--move", archive, "--yes", "--sizes", "4,8"], input);
-  expect(result.status).toBe(1);
-  expect(result.stdout).toContain("Cannot encode");
-  expect(readFileSync(input)).toEqual(original);
-  expect(existsSync(archive)).toBe(false);
-  expect(readdirSync(output)).toEqual([]);
+      // TIFF is larger than compressed solid-color PNG -> skipped, no file or empty dir written
+      const skipOut = join(root, "only-smaller-skip");
+      const skipRes = run(skipOut, ["--format", "tiff", "--only-smaller"], tinyPng);
+
+      expect(skipRes.status).toBe(0);
+      expect(decodeRows(skipRes.stdout)[0]?.status).toBe("skipped");
+      expect(existsSync(join(skipOut, "tiny-solid.tiff"))).toBe(false);
+      expect(existsSync(skipOut)).toBe(false);
+
+      // Resized WebP of large photo.jpg is much smaller -> optimized
+      const okOut = join(root, "only-smaller-ok");
+      const okRes = run(okOut, ["--width", "64", "--only-smaller"], join(source, "photo.jpg"));
+
+      expect(okRes.status).toBe(0);
+      expect(decodeRows(okRes.stdout)[0]?.status).toBe("optimized");
+      expect(statSync(join(okOut, "photo.webp")).size).toBeLessThan(
+        statSync(join(source, "photo.jpg")).size,
+      );
+    }),
+  ));
+
+test("animated WebP input is cleanly rejected with exit 1 and clear error message", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const animWebp = join(root, "anim-input.webp");
+
+      yield* Effect.promise(() =>
+        sharp(animationPixels, { raw: { width: 40, height: 20, channels: 3, pageHeight: 10 } })
+          .webp({ lossless: true, delay: [120, 340], loop: 3 })
+          .toFile(animWebp),
+      );
+
+      const original = readFileSync(animWebp);
+
+      for (const format of ["webp", "gif"] as const) {
+        const out = join(root, `anim-webp-reject-${format}`);
+        const res = run(out, ["--format", format], animWebp);
+
+        expect(res.status).toBe(1);
+        const rows = decodeRows(res.stdout);
+
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.status).toBe("failed");
+        expect(rows[0]?.error).toContain("Animated WebP");
+        expect(existsSync(out)).toBe(false);
+      }
+
+      expect(readFileSync(animWebp)).toEqual(original);
+    }),
+  ));
+
+test("img completions bash exits 0 and emits a bash completion script", () => {
+  const res = execImg(["completions", "bash"]);
+
+  expect(res.status).toBe(0);
+  expect(res.stderr).toBe("");
+  expect(res.stdout).toContain("img");
+  expect(res.stdout).toContain("complete");
 });

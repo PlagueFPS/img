@@ -204,7 +204,8 @@ impl FormatCodec for TiffCodec {
             format: "tiff",
             message: err.to_string(),
         })?;
-        let max_bytes = usize::try_from(options.max_pixels.saturating_mul(16)).unwrap_or(usize::MAX);
+        let max_bytes =
+            usize::try_from(options.max_pixels.saturating_mul(16)).unwrap_or(usize::MAX);
         let mut limits = Limits::default();
         limits.decoding_buffer_size = max_bytes;
         decoder = decoder.with_limits(limits);

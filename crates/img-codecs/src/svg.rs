@@ -79,15 +79,15 @@ impl FormatCodec for SvgCodec {
             format: "svg",
             message: format!("Failed to allocate SVG rasterization surface {width}x{height}."),
         })?;
-        resvg::render(&tree, Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+        resvg::render(
+            &tree,
+            Transform::from_scale(scale, scale),
+            &mut pixmap.as_mut(),
+        );
 
         // tiny-skia renders premultiplied RGBA; convert back to straight RGBA8.
         let mut rgba = try_alloc_rgba(width, height, options.max_pixels)?;
-        for (src, dst) in pixmap
-            .data()
-            .chunks_exact(4)
-            .zip(rgba.chunks_exact_mut(4))
-        {
+        for (src, dst) in pixmap.data().chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
             let a = src[3];
             if a == 0 {
                 dst.fill(0);

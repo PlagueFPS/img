@@ -182,8 +182,8 @@ pub fn plan(config: &OptimizeConfig) -> Result<Vec<Job>, CoreError> {
 
     for raw_input in config.normalized_inputs() {
         let input_abs = resolve_abs(&raw_input)?;
-        let input_meta = fs::symlink_metadata(&input_abs)
-            .map_err(|e| CoreError::io(&input_abs, e))?;
+        let input_meta =
+            fs::symlink_metadata(&input_abs).map_err(|e| CoreError::io(&input_abs, e))?;
 
         let file_type = input_meta.file_type();
         if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
@@ -209,10 +209,9 @@ pub fn plan(config: &OptimizeConfig) -> Result<Vec<Job>, CoreError> {
         }
 
         let base = if file_type.is_file() {
-            source
-                .parent()
-                .map(Path::to_path_buf)
-                .ok_or_else(|| CoreError::Planning("Source file has no parent directory.".to_owned()))?
+            source.parent().map(Path::to_path_buf).ok_or_else(|| {
+                CoreError::Planning("Source file has no parent directory.".to_owned())
+            })?
         } else {
             source.clone()
         };

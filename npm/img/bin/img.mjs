@@ -3,8 +3,9 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
 const RELEASES_URL = "https://github.com/PlagueFPS/img/releases";
 
@@ -51,6 +52,18 @@ function resolveBinary() {
   try {
     pkgJsonPath = require.resolve(`${target.pkg}/package.json`);
   } catch {
+    // Allow running directly from a local repository checkout where target/release/img exists.
+    const repoBinary = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../..",
+      "target",
+      "release",
+      process.platform === "win32" ? "img.exe" : "img",
+    );
+    if (existsSync(repoBinary)) {
+      return repoBinary;
+    }
+
     fail(
       `Optional platform package ${target.pkg} is not installed.\n` +
         `This commonly happens when installing with --no-optional, --omit=optional, ` +
