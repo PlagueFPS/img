@@ -23,15 +23,18 @@ function fail(message) {
 
 function resolveBinary() {
   const override = process.env.IMG_BINARY_PATH?.trim();
+
   if (override) {
     if (!existsSync(override)) {
       fail(`IMG_BINARY_PATH points to a missing file: ${override}`);
     }
+
     return override;
   }
 
   const key = `${process.platform}:${process.arch}`;
   const target = PLATFORMS[key];
+
   if (!target) {
     const supported = Object.keys(PLATFORMS).join(", ");
     fail(
@@ -44,6 +47,7 @@ function resolveBinary() {
 
   const require = createRequire(import.meta.url);
   let pkgJsonPath;
+
   try {
     pkgJsonPath = require.resolve(`${target.pkg}/package.json`);
   } catch {
@@ -57,6 +61,7 @@ function resolveBinary() {
   }
 
   const binPath = join(dirname(pkgJsonPath), target.bin);
+
   if (!existsSync(binPath)) {
     fail(
       `Expected native binary not found at ${binPath} (from ${target.pkg}).\n` +
@@ -68,6 +73,7 @@ function resolveBinary() {
 }
 
 const binPath = resolveBinary();
+
 const result = spawnSync(binPath, process.argv.slice(2), { stdio: "inherit" });
 
 if (result.error) {

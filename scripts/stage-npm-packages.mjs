@@ -1,29 +1,26 @@
 #!/usr/bin/env node
 
-import {
-  chmodSync,
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+
 const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 
 const REPOSITORY = {
   type: "git",
   url: "git+https://github.com/PlagueFPS/img.git",
 };
+
 const HOMEPAGE = "https://github.com/PlagueFPS/img#readme";
+
 const BUGS = {
   url: "https://github.com/PlagueFPS/img/issues",
 };
+
 const PUBLISH_CONFIG = {
   access: "public",
 };
@@ -106,6 +103,7 @@ function copyLicenses(pkgDir) {
 
   const thirdPartyDir = join(pkgDir, "THIRD_PARTY_LICENSES");
   mkdirSync(thirdPartyDir, { recursive: true });
+
   for (const item of THIRD_PARTY_LICENSES) {
     assertExists(item.src, item.destName);
     copyFileSync(item.src, join(thirdPartyDir, item.destName));
@@ -139,11 +137,13 @@ function stagePlatformPackage(entry, version, binariesDir, outDir) {
     files: ["bin", "LICENSE", "THIRD_PARTY_LICENSES"],
     publishConfig: PUBLISH_CONFIG,
   };
+
   if (entry.libc) {
     manifest.libc = entry.libc;
   }
 
   writeJson(join(pkgDir, "package.json"), manifest);
+
   return pkgDir;
 }
 
@@ -168,9 +168,7 @@ function stageRootPackage(version, outDir) {
   copyFileSync(changelogSrc, join(pkgDir, "CHANGELOG.md"));
   copyLicenses(pkgDir);
 
-  const optionalDependencies = Object.fromEntries(
-    TARGETS.map((entry) => [entry.pkgName, version]),
-  );
+  const optionalDependencies = Object.fromEntries(TARGETS.map((entry) => [entry.pkgName, version]));
 
   const manifest = {
     name: "@plaguefps/img",
@@ -184,13 +182,7 @@ function stageRootPackage(version, outDir) {
     bin: {
       img: "bin/img.mjs",
     },
-    files: [
-      "bin",
-      "README.md",
-      "CHANGELOG.md",
-      "LICENSE",
-      "THIRD_PARTY_LICENSES",
-    ],
+    files: ["bin", "README.md", "CHANGELOG.md", "LICENSE", "THIRD_PARTY_LICENSES"],
     engines: {
       node: ">=18.0.0",
     },
@@ -199,6 +191,7 @@ function stageRootPackage(version, outDir) {
   };
 
   writeJson(join(pkgDir, "package.json"), manifest);
+
   return pkgDir;
 }
 
@@ -218,18 +211,22 @@ function main() {
     process.stdout.write(
       "Usage: stage-npm-packages.mjs --version <semver> --binaries-dir <dir> [--out-dir <dir>] [--target <rust-target>]\n",
     );
+
     return;
   }
 
   const version = values.version?.trim();
+
   if (!version) {
     fail("Missing required --version <semver>");
   }
+
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
     fail(`Invalid semver version: ${version}`);
   }
 
   const binariesDir = values["binaries-dir"]?.trim();
+
   if (!binariesDir) {
     fail("Missing required --binaries-dir <dir>");
   }
@@ -238,23 +235,26 @@ function main() {
   const resolvedOutDir = resolve(values["out-dir"] ?? "dist-npm");
 
   let selectedTargets = TARGETS;
+
   if (values.target) {
     const match = TARGETS.find((entry) => entry.target === values.target);
+
     if (!match) {
       const valid = TARGETS.map((entry) => entry.target).join(", ");
       fail(`Unknown --target "${values.target}". Expected one of: ${valid}`);
     }
+
     selectedTargets = [match];
   }
 
   mkdirSync(resolvedOutDir, { recursive: true });
 
   const staged = [];
+
   for (const entry of selectedTargets) {
-    staged.push(
-      stagePlatformPackage(entry, version, resolvedBinariesDir, resolvedOutDir),
-    );
+    staged.push(stagePlatformPackage(entry, version, resolvedBinariesDir, resolvedOutDir));
   }
+
   staged.push(stageRootPackage(version, resolvedOutDir));
 
   for (const dir of staged) {
