@@ -13,12 +13,12 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 fast_image_resize = "6.2"
 gif = "0.14"
-imagequant = "4.4"
 img-parts = "0.4"
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 kamadak-exif = "0.6"
 oxideav-avif = "0.0.20"
 png = { version = "0.18", features = ["zlib-rs"] }
+quantette = { version = "0.6", default-features = false, features = ["kmeans", "threads"] }
 ravif = { version = "0.13", default-features = false, features = ["threading"] }
 rayon = "1"
 resvg = "0.51"

@@ -7,7 +7,6 @@ repository.workspace = true
 
 [dependencies]
 gif.workspace = true
-imagequant.workspace = true
 img-core = { path = "../img-core" }
 img-parts.workspace = true
 img-webp = { path = "../img-webp" }
@@ -15,6 +14,7 @@ jpeg-encoder.workspace = true
 kamadak-exif.workspace = true
 oxideav-avif.workspace = true
 png.workspace = true
+quantette.workspace = true
 ravif.workspace = true
 resvg.workspace = true
 rgb.workspace = true

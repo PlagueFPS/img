@@ -203,52 +203,91 @@ fn encode_paletted_png(
     image: &EncodeInput<'_>,
     quality: u8,
 ) -> Result<(), CodecError> {
-    let width = usize::try_from(image.width).map_err(|_| CodecError::Encode {
+    use quantette::deps::palette::Srgb;
+    use quantette::{ImageRef, PaletteSize, Pipeline, QuantizeMethod};
+
+    let has_transparent = image.rgba.chunks_exact(4).any(|px| px[3] == 0);
+    let max_colors: u16 = if has_transparent { 255 } else { 256 };
+    // Map quality 1..=100 into 16..=max_colors (clamped so quality 80..=100 uses full palette).
+    let target_colors = if quality >= 80 {
+        max_colors
+    } else {
+        let scaled = 16 + (u16::from(quality) * (max_colors - 16)) / 80;
+        scaled.clamp(2, max_colors)
+    };
+    let palette_size = PaletteSize::try_from(target_colors).map_err(|err| CodecError::Encode {
         format: "png",
-        message: "Image width exceeds usize.".to_owned(),
-    })?;
-    let height = usize::try_from(image.height).map_err(|_| CodecError::Encode {
-        format: "png",
-        message: "Image height exceeds usize.".to_owned(),
+        message: format!("invalid palette size: {err}"),
     })?;
 
-    let pixels: Vec<imagequant::RGBA> = image
+    let srgb_pixels: Vec<Srgb<u8>> = image
         .rgba
         .chunks_exact(4)
-        .map(|px| imagequant::RGBA::new(px[0], px[1], px[2], px[3]))
+        .map(|px| Srgb::new(px[0], px[1], px[2]))
         .collect();
 
-    let mut liq = imagequant::new();
-    liq.set_quality(0, quality.clamp(1, 100))
-        .map_err(|err| CodecError::Encode {
+    let img_ref = ImageRef::new(image.width, image.height, &srgb_pixels).map_err(|err| {
+        CodecError::Encode {
             format: "png",
-            message: format!("imagequant quality setup failed: {err}"),
-        })?;
-    let mut img = liq
-        .new_image_borrowed(&pixels, width, height, 0.0)
-        .map_err(|err| CodecError::Encode {
-            format: "png",
-            message: format!("imagequant image creation failed: {err}"),
-        })?;
-    let mut res = liq.quantize(&mut img).map_err(|err| CodecError::Encode {
-        format: "png",
-        message: format!("imagequant quantization failed: {err}"),
-    })?;
-    let (palette, indices) = res.remapped(&mut img).map_err(|err| CodecError::Encode {
-        format: "png",
-        message: format!("imagequant remapping failed: {err}"),
+            message: format!("quantette image setup failed: {err}"),
+        }
     })?;
 
-    let mut plte = Vec::with_capacity(palette.len() * 3);
-    let mut trns = Vec::with_capacity(palette.len());
-    let mut has_trns = false;
-    for entry in &palette {
-        plte.push(entry.r);
-        plte.push(entry.g);
-        plte.push(entry.b);
-        trns.push(entry.a);
-        if entry.a < 255 {
-            has_trns = true;
+    let indexed = Pipeline::new()
+        .palette_size(palette_size)
+        .quantize_method(QuantizeMethod::kmeans())
+        .input_image(img_ref)
+        .output_srgb8_indexed_image();
+
+    let (rgb_palette, mut indices) = indexed.into_parts();
+
+    let mut plte = Vec::with_capacity((rgb_palette.len() + usize::from(has_transparent)) * 3);
+    let mut trns = Vec::with_capacity(rgb_palette.len() + usize::from(has_transparent));
+
+    if has_transparent {
+        // Reserve index 0 for fully transparent pixels; shift quantized indices by +1.
+        plte.extend_from_slice(&[0, 0, 0]);
+        trns.push(0);
+        for (idx, px) in indices.iter_mut().zip(image.rgba.chunks_exact(4)) {
+            if px[3] == 0 {
+                *idx = 0;
+            } else {
+                *idx = idx.saturating_add(1);
+            }
+        }
+    }
+
+    for color in &rgb_palette {
+        plte.push(color.red);
+        plte.push(color.green);
+        plte.push(color.blue);
+    }
+
+    let mut has_trns = has_transparent;
+    if image.has_alpha {
+        let palette_len = rgb_palette.len() + usize::from(has_transparent);
+        let mut alpha_sums = vec![0u64; palette_len];
+        let mut alpha_counts = vec![0u64; palette_len];
+
+        for (&idx, px) in indices.iter().zip(image.rgba.chunks_exact(4)) {
+            let slot = usize::from(idx);
+            if slot < palette_len {
+                alpha_sums[slot] += u64::from(px[3]);
+                alpha_counts[slot] += 1;
+            }
+        }
+
+        let start = usize::from(has_transparent);
+        for slot in start..palette_len {
+            let count = alpha_counts[slot];
+            let mean_alpha = (alpha_sums[slot] + count / 2)
+                .checked_div(count)
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(255);
+            if mean_alpha < 255 {
+                has_trns = true;
+            }
+            trns.push(mean_alpha);
         }
     }
 
