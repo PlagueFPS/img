@@ -63,7 +63,7 @@ impl<T> InBounds<T> for [T] {
 
     #[inline(always)]
     fn update<R: Default>(&mut self, index: usize, change: impl FnOnce(&mut T) -> R) -> R {
-        known(self.get_mut(index)).map(change).unwrap_or_default()
+        known(self.get_mut(index)).map_or_else(R::default, change)
     }
 
     #[inline(always)]

@@ -220,8 +220,7 @@ pub fn plan(config: &OptimizeConfig) -> Result<Vec<Job>, CoreError> {
             if !is_supported_extension(&source) {
                 let ext = source
                     .extension()
-                    .map(|e| format!(".{}", e.to_string_lossy()))
-                    .unwrap_or_default();
+                    .map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
                 return Err(CoreError::Planning(format!(
                     "Unsupported input extension: {ext}"
                 )));
