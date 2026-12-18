@@ -248,7 +248,7 @@ fn gif_still_animated_and_rejects_lossless() {
     let registry = CodecRegistry::new();
     let frame1 = gradient_rgba(24, 16, false);
     let mut frame2 = frame1.clone();
-    for px in frame2.chunks_exact_mut(4) {
+    for px in frame2.as_chunks_mut::<4>().0 {
         px[0] = 255 - px[0];
     }
 

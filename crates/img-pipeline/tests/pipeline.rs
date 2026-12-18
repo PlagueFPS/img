@@ -198,7 +198,9 @@ fn cover_compass_and_smart_crop_select_expected_regions() {
         let smart = run_crop(mode);
         // Smart crop should pick the textured/colorful right side instead of flat gray!
         let avg_luma: f64 = smart
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| f64::from(px[0]) + f64::from(px[1]) + f64::from(px[2]))
             .sum::<f64>()
             / f64::from(100 * 100 * 3);

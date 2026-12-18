@@ -308,7 +308,7 @@ pub fn pad_rgba_onto_canvas(
     let (canvas_w, canvas_h) = canvas_dims;
     let (offset_x, offset_y) = offset;
     let mut canvas = try_alloc_rgba(canvas_w, canvas_h, MAX_INPUT_PIXELS)?;
-    for px in canvas.chunks_exact_mut(4) {
+    for px in canvas.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&background);
     }
 
@@ -371,7 +371,7 @@ pub fn flatten_rgba(rgba: &mut [u8], background: [u8; 4]) {
     let bg_r = u32::from(background[0]);
     let bg_g = u32::from(background[1]);
     let bg_b = u32::from(background[2]);
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = u32::from(px[3]);
         if a < 255 {
             let inv = 255 - a;

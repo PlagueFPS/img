@@ -87,7 +87,13 @@ impl FormatCodec for SvgCodec {
 
         // tiny-skia renders premultiplied RGBA; convert back to straight RGBA8.
         let mut rgba = try_alloc_rgba(width, height, options.max_pixels)?;
-        for (src, dst) in pixmap.data().chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        for (src, dst) in pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+        {
             let a = src[3];
             if a == 0 {
                 dst.fill(0);

@@ -301,5 +301,5 @@ pub fn try_alloc_rgba(width: u32, height: u32, max_pixels: u64) -> Result<Vec<u8
 }
 
 pub fn rgba_has_transparency(rgba: &[u8]) -> bool {
-    rgba.chunks_exact(4).any(|px| px[3] < 255)
+    rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255)
 }

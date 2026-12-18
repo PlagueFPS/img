@@ -133,7 +133,9 @@ impl FormatCodec for AvifCodec {
         let avif_result = if image.has_alpha {
             let pixels: Vec<RGBA8> = image
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|px| RGBA8::new(px[0], px[1], px[2], px[3]))
                 .collect();
             let img = Img::new(pixels.as_slice(), width, height);
@@ -144,7 +146,9 @@ impl FormatCodec for AvifCodec {
         } else {
             let pixels: Vec<RGB8> = image
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|px| RGB8::new(px[0], px[1], px[2]))
                 .collect();
             let img = Img::new(pixels.as_slice(), width, height);

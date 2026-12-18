@@ -101,7 +101,12 @@ impl FormatCodec for PngCodec {
                 rgba.copy_from_slice(frame_bytes);
             }
             png::ColorType::Rgb => {
-                for (src, dst) in frame_bytes.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
+                for (src, dst) in frame_bytes
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+                {
                     dst[0] = src[0];
                     dst[1] = src[1];
                     dst[2] = src[2];
@@ -109,7 +114,12 @@ impl FormatCodec for PngCodec {
                 }
             }
             png::ColorType::GrayscaleAlpha => {
-                for (src, dst) in frame_bytes.chunks_exact(2).zip(rgba.chunks_exact_mut(4)) {
+                for (src, dst) in frame_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+                {
                     dst[0] = src[0];
                     dst[1] = src[0];
                     dst[2] = src[0];
@@ -117,7 +127,10 @@ impl FormatCodec for PngCodec {
                 }
             }
             png::ColorType::Grayscale => {
-                for (&gray, dst) in frame_bytes.iter().zip(rgba.chunks_exact_mut(4)) {
+                for (&gray, dst) in frame_bytes
+                    .iter()
+                    .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+                {
                     dst[0] = gray;
                     dst[1] = gray;
                     dst[2] = gray;
@@ -176,7 +189,7 @@ impl FormatCodec for PngCodec {
             } else {
                 encoder.set_color(png::ColorType::Rgb);
                 let mut rgb = Vec::with_capacity((image.rgba.len() / 4) * 3);
-                for px in image.rgba.chunks_exact(4) {
+                for px in image.rgba.as_chunks::<4>().0 {
                     rgb.push(px[0]);
                     rgb.push(px[1]);
                     rgb.push(px[2]);
@@ -210,7 +223,7 @@ fn encode_paletted_png(
     use quantette::deps::palette::Srgb;
     use quantette::{ImageRef, PaletteSize, Pipeline, QuantizeMethod};
 
-    let has_transparent = image.rgba.chunks_exact(4).any(|px| px[3] == 0);
+    let has_transparent = image.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0);
     let max_colors: u16 = if has_transparent { 255 } else { 256 };
     // Map quality 1..=100 into 16..=max_colors (clamped so quality 80..=100 uses full palette).
     let target_colors = if quality >= 80 {
@@ -226,7 +239,9 @@ fn encode_paletted_png(
 
     let srgb_pixels: Vec<Srgb<u8>> = image
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|px| Srgb::new(px[0], px[1], px[2]))
         .collect();
 
@@ -252,7 +267,7 @@ fn encode_paletted_png(
         // Reserve index 0 for fully transparent pixels; shift quantized indices by +1.
         plte.extend_from_slice(&[0, 0, 0]);
         trns.push(0);
-        for (idx, px) in indices.iter_mut().zip(image.rgba.chunks_exact(4)) {
+        for (idx, px) in indices.iter_mut().zip(image.rgba.as_chunks::<4>().0.iter()) {
             if px[3] == 0 {
                 *idx = 0;
             } else {
@@ -273,7 +288,7 @@ fn encode_paletted_png(
         let mut alpha_sums = vec![0u64; palette_len];
         let mut alpha_counts = vec![0u64; palette_len];
 
-        for (&idx, px) in indices.iter().zip(image.rgba.chunks_exact(4)) {
+        for (&idx, px) in indices.iter().zip(image.rgba.as_chunks::<4>().0.iter()) {
             let slot = usize::from(idx);
             if slot < palette_len {
                 alpha_sums[slot] += u64::from(px[3]);

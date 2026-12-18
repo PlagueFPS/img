@@ -129,7 +129,12 @@ fn lossless_roundtrip_opaque_and_alpha() {
 
         // Lossless WebP preserves every visible pixel exactly; fully transparent pixels
         // may have their RGB cleared to 0 for better compression.
-        for (src, dst) in input.chunks_exact(4).zip(decoded.rgba.chunks_exact(4)) {
+        for (src, dst) in input
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(decoded.rgba.as_chunks::<4>().0.iter())
+        {
             assert_eq!(src[3], dst[3], "alpha mismatch");
             if src[3] != 0 {
                 assert_eq!(src, dst, "visible pixel mismatch");
@@ -177,8 +182,10 @@ fn lossy_roundtrip_qualities_50_80_95_opaque_and_alpha() {
         assert_eq!((decoded_a.width, decoded_a.height), (width, height));
         assert!(decoded_a.has_alpha);
         for (src, dst) in alpha_input
-            .chunks_exact(4)
-            .zip(decoded_a.rgba.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(decoded_a.rgba.as_chunks::<4>().0.iter())
         {
             assert_eq!(src[3], dst[3], "lossy alpha channel must remain lossless");
         }

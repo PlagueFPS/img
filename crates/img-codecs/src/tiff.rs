@@ -92,7 +92,12 @@ fn decode_tiff_samples(
             true
         }
         ColorType::RGB(_) => {
-            for (src, dst) in samples.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
+            for (src, dst) in samples
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[0];
                 dst[1] = src[1];
                 dst[2] = src[2];
@@ -101,7 +106,7 @@ fn decode_tiff_samples(
             false
         }
         ColorType::Gray(_) => {
-            for (&g, dst) in samples.iter().zip(rgba.chunks_exact_mut(4)) {
+            for (&g, dst) in samples.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
                 dst[0] = g;
                 dst[1] = g;
                 dst[2] = g;
@@ -110,7 +115,12 @@ fn decode_tiff_samples(
             false
         }
         ColorType::GrayA(_) => {
-            for (src, dst) in samples.chunks_exact(2).zip(rgba.chunks_exact_mut(4)) {
+            for (src, dst) in samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[0];
                 dst[1] = src[0];
                 dst[2] = src[0];
@@ -119,7 +129,12 @@ fn decode_tiff_samples(
             true
         }
         ColorType::CMYK(_) => {
-            for (src, dst) in samples.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            for (src, dst) in samples
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+            {
                 let c = f32::from(src[0]) / 255.0;
                 let m = f32::from(src[1]) / 255.0;
                 let y = f32::from(src[2]) / 255.0;
@@ -135,7 +150,12 @@ fn decode_tiff_samples(
             false
         }
         ColorType::YCbCr(_) => {
-            for (src, dst) in samples.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
+            for (src, dst) in samples
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+            {
                 let y = f32::from(src[0]);
                 let cb = f32::from(src[1]) - 128.0;
                 let cr = f32::from(src[2]) - 128.0;
@@ -271,7 +291,7 @@ impl FormatCodec for TiffCodec {
                 })?;
         } else {
             let mut rgb = Vec::with_capacity((image.rgba.len() / 4) * 3);
-            for px in image.rgba.chunks_exact(4) {
+            for px in image.rgba.as_chunks::<4>().0 {
                 rgb.push(px[0]);
                 rgb.push(px[1]);
                 rgb.push(px[2]);
