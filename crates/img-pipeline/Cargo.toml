@@ -1,0 +1,17 @@
+[package]
+name = "img-pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fast_image_resize.workspace = true
+img-codecs = { path = "../img-codecs" }
+img-core = { path = "../img-core" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

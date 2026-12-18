@@ -13,6 +13,7 @@ path = "src/main.rs"
 clap.workspace = true
 clap_complete.workspace = true
 img-core = { path = "../img-core" }
+img-pipeline = { path = "../img-pipeline" }
 schemars.workspace = true
 serde_json.workspace = true
 

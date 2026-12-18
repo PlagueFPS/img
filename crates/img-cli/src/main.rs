@@ -8,9 +8,10 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use img_core::{
     CliErrorEnvelope, CoreError, FitMode, ImageProcessor, InspectResult, JobOutcome, JobResult,
-    NoopProcessor, OptimizeConfig, OutputFormat, Position, RelocationStatus, ReportEnvelope,
-    SizeMetrics, dedupe_sizes, execute, plan, summarize, system_default_concurrency,
+    OptimizeConfig, OutputFormat, Position, RelocationStatus, ReportEnvelope, SizeMetrics,
+    dedupe_sizes, execute, plan, summarize, system_default_concurrency,
 };
+use img_pipeline::PipelineProcessor;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -528,7 +529,7 @@ fn run_completions(args: &CompletionsArgs) -> ExitCode {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let processor = NoopProcessor;
+    let processor = PipelineProcessor::new();
 
     match cli.command {
         Commands::Optimize(args) => run_optimize(args, &processor),
