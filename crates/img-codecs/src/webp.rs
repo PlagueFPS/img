@@ -206,8 +206,9 @@ impl FormatCodec for LibWebpCodec {
 }
 
 /// High-speed WebP codec backed by `img-webp` (adapted Bun safe-Rust + Google Highway SIMD)
-/// for all probes, decodes, and default `--effort 4` encodes, falling back to `LibWebpCodec`
-/// (`thread_level = 1`) when `--effort != 4`.
+/// for all probes, decodes, and `--effort 0..=4` encodes (where Highway `method = 4` is both
+/// faster and smaller than `libwebp` at `0..=3`), falling back to `LibWebpCodec`
+/// (`thread_level = 1`) only when `--effort > 4`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HighwayWebpCodec;
 
@@ -305,7 +306,7 @@ impl FormatCodec for HighwayWebpCodec {
             ));
         }
 
-        if options.effort != 4 {
+        if options.effort > 4 {
             return LibWebpCodec.encode(image, options);
         }
 
