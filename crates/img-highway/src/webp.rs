@@ -109,7 +109,8 @@ impl Plane<'_> {
     /// To the first of `count` macroblocks of `size` samples by `size`, which have `rows_above`.
     #[inline(always)]
     fn as_mut_ptr(&mut self, size: usize, count: usize, rows_above: usize) -> *mut u8 {
-        let below = self.samples.len().saturating_sub(self.start);
+        assert!(self.start <= self.samples.len());
+        let below = self.samples.len() - self.start;
         assert!(
             count <= self.stride / size
                 && self.stride <= below / size
@@ -253,7 +254,7 @@ unsafe extern "C" {
         out: &mut LumaCandidates,
     ) -> u8;
 
-    safe fn highway_webp_try_straight_modes(
+    fn highway_webp_try_straight_modes(
         edge_start: u64,
         edge_end: u64,
         context: u8,
@@ -264,7 +265,7 @@ unsafe extern "C" {
         out: &mut SubblockCandidates,
     ) -> u8;
 
-    safe fn highway_webp_try_diagonal_modes(
+    fn highway_webp_try_diagonal_modes(
         edge_start: u64,
         edge_end: u64,
         context: u8,
@@ -543,18 +544,23 @@ pub fn try_straight_modes(
     texture_lambda: i32,
     out: &mut SubblockCandidates,
 ) -> u8 {
+    assert!(block.index < 16);
     let (start, end) = (block.edge as u64, (block.edge >> 64) as u64);
     let (context, index) = (block.context, block.index);
-    highway_webp_try_straight_modes(
-        start,
-        end,
-        context,
-        index,
-        source,
-        quantizer,
-        texture_lambda,
-        out,
-    )
+    // SAFETY: `block.index < 16` is asserted above, keeping C++ indexing into
+    // `source->columns`, `source->spectra`, and `source->textures` (all length 16) in bounds.
+    unsafe {
+        highway_webp_try_straight_modes(
+            start,
+            end,
+            context,
+            index,
+            source,
+            quantizer,
+            texture_lambda,
+            out,
+        )
+    }
 }
 
 /// The same for the other 6 modes. What `out` has for the first 4 stays.
@@ -566,18 +572,23 @@ pub fn try_diagonal_modes(
     texture_lambda: i32,
     out: &mut SubblockCandidates,
 ) -> u8 {
+    assert!(block.index < 16);
     let (start, end) = (block.edge as u64, (block.edge >> 64) as u64);
     let (context, index) = (block.context, block.index);
-    highway_webp_try_diagonal_modes(
-        start,
-        end,
-        context,
-        index,
-        source,
-        quantizer,
-        texture_lambda,
-        out,
-    )
+    // SAFETY: `block.index < 16` is asserted above, keeping C++ indexing into
+    // `source->columns`, `source->spectra`, and `source->textures` (all length 16) in bounds.
+    unsafe {
+        highway_webp_try_diagonal_modes(
+            start,
+            end,
+            context,
+            index,
+            source,
+            quantizer,
+            texture_lambda,
+            out,
+        )
+    }
 }
 
 /// `errors_around`, from above and from the left, are passed on from one DC to the next. They are by block and plane,
@@ -645,5 +656,247 @@ mod tests {
             let mut row = [[0u8; 4]; 9];
             undo_cross_color(&mut row, &[[0; 4]; 2], 2);
         }));
+    }
+
+    #[test]
+    fn ffi_bounds_plane_as_mut_ptr_exhaustive_and_overflow() {
+        let mut storage = [0u8; 160];
+        for (size, rows_above) in [(16usize, 4usize), (8, 4), (16, 2)] {
+            for len in [0usize, 1, 32, 64, 128, 160] {
+                for start in [0usize, 1, 16, 32, 64, len, len + 1] {
+                    for stride in [0usize, 8, 16, 32] {
+                        for count in [0usize, 1, 2] {
+                            let res = catch_unwind(AssertUnwindSafe(|| {
+                                let mut plane = Plane {
+                                    samples: &mut storage[..len],
+                                    stride,
+                                    start,
+                                };
+                                let _ = plane.as_mut_ptr(size, count, rows_above);
+                            }));
+
+                            let len128 = len as u128;
+                            let start128 = start as u128;
+                            let stride128 = stride as u128;
+                            let count128 = count as u128;
+                            let size128 = size as u128;
+                            let above128 = rows_above as u128;
+                            let mathematically_valid = start128 <= len128
+                                && count128 * size128 <= stride128
+                                && start128 + stride128 * size128 <= len128
+                                && stride128 * above128 <= start128;
+
+                            assert_eq!(
+                                res.is_ok(),
+                                mathematically_valid,
+                                "mismatch for size={size} rows_above={rows_above} len={len} start={start} stride={stride} count={count}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Overflow and out-of-bounds start edge cases must panic even when count == 0.
+        for (start, stride, count) in [
+            (1usize, 0usize, 0usize),
+            (usize::MAX, 0, 0),
+            (usize::MAX, usize::MAX, 1),
+            (0, usize::MAX, 1),
+        ] {
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                let mut empty = [];
+                let mut plane = Plane {
+                    samples: &mut empty,
+                    stride,
+                    start,
+                };
+                let _ = plane.as_mut_ptr(16, count, 4);
+            }))
+            .is_err();
+            assert!(
+                panicked,
+                "expected panic for start={start} stride={stride} count={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn ffi_bounds_upsample_exhaustive_and_overflow() {
+        let from_buf = [0u8; 66];
+        let mut to_a = [0u8; 130];
+        let mut to_b = [0u8; 130];
+
+        for count in [0usize, 1, ROW_STEP - 1, ROW_STEP, ROW_STEP + 1] {
+            let padded = count.div_ceil(ROW_STEP) * ROW_STEP;
+            for from_len in [0usize, padded, padded + 1] {
+                for to_len in [0usize, (2 * padded).saturating_sub(1), 2 * padded] {
+                    if from_len > from_buf.len() || to_len > to_a.len() {
+                        continue;
+                    }
+                    let res = catch_unwind(AssertUnwindSafe(|| {
+                        upsample(
+                            [&from_buf[..from_len], &from_buf[..from_len]],
+                            [&mut to_a[..to_len], &mut to_b[..to_len]],
+                            count,
+                        );
+                    }));
+                    let valid = from_len > padded && to_len >= 2 * padded;
+                    assert_eq!(
+                        res.is_ok(),
+                        valid,
+                        "mismatch for count={count} from_len={from_len} to_len={to_len}"
+                    );
+                }
+            }
+        }
+
+        // Overflow boundary: count = usize::MAX must panic before FFI.
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                upsample([&from_buf, &from_buf], [&mut to_a, &mut to_b], usize::MAX);
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ffi_bounds_yuv_to_rgba_exhaustive_and_overflow() {
+        let plane = [128u8; ROW_STEP * 2];
+
+        for cap in [0usize, 1, 16, ROW_STEP] {
+            for init_len in [0usize, cap / 2, cap] {
+                for start in [0usize, init_len, init_len + 1] {
+                    for width in [0usize, 1, 16, ROW_STEP, ROW_STEP + 1] {
+                        for plane_len in [0usize, ROW_STEP - 1, ROW_STEP, ROW_STEP * 2] {
+                            let res = catch_unwind(AssertUnwindSafe(|| {
+                                let mut rgba = Vec::with_capacity(cap);
+                                rgba.resize(init_len, [0u8; 4]);
+                                yuv_to_rgba(
+                                    [
+                                        &plane[..plane_len],
+                                        &plane[..plane_len],
+                                        &plane[..plane_len],
+                                        &plane[..plane_len],
+                                    ],
+                                    &mut rgba,
+                                    start,
+                                    width,
+                                );
+                                assert!(rgba.len() <= rgba.capacity());
+                            }));
+                            let padded = width.next_multiple_of(ROW_STEP);
+                            let valid =
+                                start <= init_len && start + width <= cap && plane_len >= padded;
+                            assert_eq!(
+                                res.is_ok(),
+                                valid,
+                                "mismatch for cap={cap} init_len={init_len} start={start} width={width} plane_len={plane_len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Overflow boundary: width = usize::MAX must panic before FFI.
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let mut rgba = Vec::with_capacity(ROW_STEP);
+                yuv_to_rgba([&plane, &plane, &plane, &plane], &mut rgba, 0, usize::MAX);
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ffi_bounds_vp8l_transforms_exhaustive() {
+        let above_buf = [[0u8; 4]; 34];
+        let tiles_buf = [[0u8; 4]; 10];
+
+        for row_len in [0usize, 1, 2, 4, 8, 9, 16, 17, 33] {
+            for tiles_len in [0usize, 1, 2, 3, 5, 9] {
+                for tile_bits in [0u32, 1, 2, 3, 4, 15, 16, 31, u32::MAX] {
+                    // undo_prediction
+                    let pred_res = catch_unwind(AssertUnwindSafe(|| {
+                        let mut row = vec![[0u8; 4]; row_len];
+                        undo_prediction(
+                            &mut row,
+                            &above_buf[..row_len],
+                            &tiles_buf[..tiles_len],
+                            tile_bits,
+                        );
+                    }));
+                    let pred_valid =
+                        row_len > 0 && tile_bits < 16 && ((row_len - 1) >> tile_bits) < tiles_len;
+                    assert_eq!(
+                        pred_res.is_ok(),
+                        pred_valid,
+                        "undo_prediction mismatch for row_len={row_len} tiles_len={tiles_len} tile_bits={tile_bits}"
+                    );
+
+                    // undo_cross_color
+                    let cc_res = catch_unwind(AssertUnwindSafe(|| {
+                        let mut row = vec![[0u8; 4]; row_len];
+                        undo_cross_color(&mut row, &tiles_buf[..tiles_len], tile_bits);
+                    }));
+                    let cc_valid = tile_bits < 16
+                        && (row_len == 0 || ((row_len - 1) >> tile_bits) < tiles_len);
+                    assert_eq!(
+                        cc_res.is_ok(),
+                        cc_valid,
+                        "undo_cross_color mismatch for row_len={row_len} tiles_len={tiles_len} tile_bits={tile_bits}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ffi_bounds_subblock_index_enforced() {
+        let mut scratch = Scratch::default();
+        let quantizer = Quantizer {
+            steps: [[[1; 2]; 4]; 2],
+            reciprocals: [[[1; 2]; 4]; 2],
+            doubled_reciprocals: [[[1; 2]; 4]; 2],
+            limits: [[[1; 2]; 4]; 2],
+            sharpening: [[[0; 2]; 4]; 4],
+        };
+
+        for index in (0usize..=20).chain([usize::MAX]) {
+            let block = Subblock {
+                index,
+                edge: 0,
+                context: 0,
+            };
+            let straight = catch_unwind(AssertUnwindSafe(|| {
+                let _ = try_straight_modes(
+                    block,
+                    &scratch.source,
+                    &quantizer,
+                    0,
+                    &mut scratch.subblock,
+                );
+            }));
+            let diagonal = catch_unwind(AssertUnwindSafe(|| {
+                let _ = try_diagonal_modes(
+                    block,
+                    &scratch.source,
+                    &quantizer,
+                    0,
+                    &mut scratch.subblock,
+                );
+            }));
+            assert_eq!(
+                straight.is_ok(),
+                index < 16,
+                "try_straight_modes index={index}"
+            );
+            assert_eq!(
+                diagonal.is_ok(),
+                index < 16,
+                "try_diagonal_modes index={index}"
+            );
+        }
     }
 }
