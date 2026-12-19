@@ -56,7 +56,17 @@ export default defineConfig({
     overrides: [
       {
         files: ["tests/**/*.ts"],
-        rules: { "effecttsgo/node-builtin-import": "off" },
+        rules: {
+          "effecttsgo/async-function": "off",
+          "effecttsgo/global-json": "off",
+          "effecttsgo/global-timers": "off",
+          "effecttsgo/new-promise": "off",
+          "effecttsgo/node-builtin-import": "off",
+          "effecttsgo/prefer-effect-array": "off",
+          "effecttsgo/prefer-effect-record": "off",
+          "effecttsgo/prefer-effect-string": "off",
+          "anti-slop-effect/prefer-effect-match": "off",
+        },
       },
     ],
   },
@@ -79,5 +89,5 @@ export default defineConfig({
       "scripts/**/*.mjs",
     ],
   },
-  test: { testTimeout: 30000 },
+  test: { testTimeout: 30000, maxConcurrency: 16 },
 });
