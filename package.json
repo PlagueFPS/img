@@ -1,7 +1,7 @@
 {
   "name": "@plaguefps/img",
   "version": "0.3.0",
-  "description": "An agent-friendly image optimization CLI built with Effect, powered by Sharp.",
+  "description": "An agent-friendly image optimization CLI written in Rust.",
   "homepage": "https://github.com/PlagueFPS/img#readme",
   "bugs": {
     "url": "https://github.com/PlagueFPS/img/issues"
@@ -12,41 +12,37 @@
     "url": "git+https://github.com/PlagueFPS/img.git"
   },
   "bin": {
-    "img": "dist/cli.cjs"
+    "img": "npm/img/bin/img.mjs"
   },
   "files": [
-    "dist",
-    "tools/postinstall.mjs",
-    "CHANGELOG.md"
+    "npm/img/bin/img.mjs",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "type": "module",
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "build": "vp pack",
+    "build": "cargo build --release --bin img",
     "bench": "node --experimental-strip-types tools/bench/webp.ts",
-    "dev": "vp pack --watch",
-    "test": "vp pack && vp test",
-    "check": "vp check",
+    "test": "cargo test --workspace && cargo build --release --bin img && vp test",
+    "check": "vp check && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings",
     "lint": "vp lint",
     "fmt": "vp fmt",
     "typecheck": "effect-tsgo tsc --noEmit",
-    "prepack": "pnpm run build",
     "postinstall": "node tools/postinstall.mjs",
     "changeset": "changeset",
     "version-packages": "changeset version && pnpm install --lockfile-only"
   },
-  "dependencies": {
-    "@effect/platform-node": "^4.1.2",
-    "effect": "^4.1.2",
-    "sharp": "^0.35.5"
-  },
   "devDependencies": {
     "@changesets/cli": "^3.0.3",
+    "@effect/platform-node": "^4.1.2",
     "@effect/tsgo": "0.64.1",
     "@oxlint/plugins": "1.89.0",
     "@types/node": "^26.6.5",
+    "effect": "^4.1.2",
+    "sharp": "^0.35.5",
     "typescript": "^7.0.2",
     "vite-plus": "^1.2.0"
   },

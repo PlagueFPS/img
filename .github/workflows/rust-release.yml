@@ -1,0 +1,311 @@
+name: Rust Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release semver version (for example, 0.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            bin_name: img
+            archive_ext: tar.gz
+            native: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            bin_name: img
+            archive_ext: tar.gz
+            native: true
+          - target: aarch64-apple-darwin
+            os: macos-14
+            bin_name: img
+            archive_ext: tar.gz
+            native: true
+            macosx_deployment_target: "11.0"
+          - target: x86_64-apple-darwin
+            os: macos-14
+            bin_name: img
+            archive_ext: tar.gz
+            native: false
+            macosx_deployment_target: "11.0"
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            bin_name: img.exe
+            archive_ext: zip
+            native: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION="${REF_NAME#v}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release version: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin img
+
+      - name: Smoke-test native binary
+        if: matrix.native
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          "$BIN" --version
+          "$BIN" optimize --help
+
+      - name: Stage binary and standalone archive (Unix)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          mkdir -p "artifacts/bins/$TARGET" "artifacts/archives"
+          cp "target/$TARGET/release/$BIN_NAME" "artifacts/bins/$TARGET/$BIN_NAME"
+          chmod 755 "artifacts/bins/$TARGET/$BIN_NAME"
+
+          STAGE_DIR="$RUNNER_TEMP/img-v$RELEASE_VERSION-$TARGET"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/THIRD_PARTY_LICENSES"
+          cp "artifacts/bins/$TARGET/$BIN_NAME" "$STAGE_DIR/$BIN_NAME"
+          cp LICENSE "$STAGE_DIR/LICENSE"
+          cp crates/img-webp/LICENSE "$STAGE_DIR/THIRD_PARTY_LICENSES/img-webp-LICENSE"
+          cp crates/img-highway/LICENSE "$STAGE_DIR/THIRD_PARTY_LICENSES/img-highway-LICENSE"
+
+          ARCHIVE="img-v$RELEASE_VERSION-$TARGET.tar.gz"
+          tar -czf "artifacts/archives/$ARCHIVE" -C "$RUNNER_TEMP" "img-v$RELEASE_VERSION-$TARGET"
+          (
+            cd artifacts/archives
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+            else
+              shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+            fi
+          )
+
+      - name: Stage binary and standalone archive (Windows)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "artifacts/bins/$env:TARGET" | Out-Null
+          New-Item -ItemType Directory -Force -Path "artifacts/archives" | Out-Null
+          Copy-Item "target/$env:TARGET/release/$env:BIN_NAME" "artifacts/bins/$env:TARGET/$env:BIN_NAME"
+
+          $stageDir = Join-Path $env:RUNNER_TEMP "img-v$env:RELEASE_VERSION-$env:TARGET"
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "THIRD_PARTY_LICENSES") | Out-Null
+          Copy-Item "artifacts/bins/$env:TARGET/$env:BIN_NAME" (Join-Path $stageDir $env:BIN_NAME)
+          Copy-Item "LICENSE" (Join-Path $stageDir "LICENSE")
+          Copy-Item "crates/img-webp/LICENSE" (Join-Path $stageDir "THIRD_PARTY_LICENSES/img-webp-LICENSE")
+          Copy-Item "crates/img-highway/LICENSE" (Join-Path $stageDir "THIRD_PARTY_LICENSES/img-highway-LICENSE")
+
+          $archiveName = "img-v$env:RELEASE_VERSION-$env:TARGET.zip"
+          $archivePath = Join-Path "artifacts/archives" $archiveName
+          Compress-Archive -Path $stageDir -DestinationPath $archivePath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          "$hash  $archiveName`n" | Set-Content -NoNewline -Encoding ascii (Join-Path "artifacts/archives" "$archiveName.sha256")
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: artifacts/bins
+          if-no-files-found: error
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: artifacts/archives
+          if-no-files-found: error
+
+  release:
+    name: Publish npm & GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Determine release version
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION="${REF_NAME#v}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release version: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: release-bins
+
+      - name: Download standalone archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: release-archives
+
+      - name: Assemble SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-archives
+          LC_ALL=C sort *.sha256 > SHA256SUMS.txt
+          rm -f *.sha256
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Stage npm packages
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          node scripts/stage-npm-packages.mjs \
+            --version "$RELEASE_VERSION" \
+            --binaries-dir release-bins \
+            --out-dir dist-npm
+
+      - name: Publish platform packages and wrapper to npm
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          node --input-type=module <<'JS'
+          import { execFileSync } from "node:child_process";
+          import { readFileSync } from "node:fs";
+          import { join } from "node:path";
+
+          const packageDirs = [
+            "dist-npm/img-linux-x64-gnu",
+            "dist-npm/img-linux-arm64-gnu",
+            "dist-npm/img-darwin-arm64",
+            "dist-npm/img-darwin-x64",
+            "dist-npm/img-win32-x64-msvc",
+            "dist-npm/img",
+          ];
+
+          async function isPublished(name, version) {
+            const url = `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`;
+            const response = await fetch(url, { signal: AbortSignal.timeout(30000) });
+            if (response.status === 404) return false;
+            if (!response.ok) {
+              throw new Error(`Registry check failed (${response.status}) for ${name}@${version}`);
+            }
+            return true;
+          }
+
+          for (const dir of packageDirs) {
+            const { name, version } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+            if (await isPublished(name, version)) {
+              console.log(`Skipping ${name}@${version} (already published)`);
+              continue;
+            }
+            const tgzName = execFileSync("npm", ["pack", "--silent", "--pack-destination", process.env.RUNNER_TEMP], {
+              cwd: dir,
+              encoding: "utf8",
+            }).trim().split("\n").pop();
+            const tgzPath = join(process.env.RUNNER_TEMP, tgzName);
+            execFileSync("npm", ["publish", tgzPath, "--access", "public"], { stdio: "inherit" });
+          }
+          JS
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          TAG="v$RELEASE_VERSION"
+          ASSETS=(
+            "release-archives/img-$TAG-x86_64-unknown-linux-gnu.tar.gz"
+            "release-archives/img-$TAG-aarch64-unknown-linux-gnu.tar.gz"
+            "release-archives/img-$TAG-aarch64-apple-darwin.tar.gz"
+            "release-archives/img-$TAG-x86_64-apple-darwin.tar.gz"
+            "release-archives/img-$TAG-x86_64-pc-windows-msvc.zip"
+            "release-archives/SHA256SUMS.txt"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --generate-notes
+          fi

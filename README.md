@@ -1,6 +1,6 @@
 # @plaguefps/img
 
-A Node.js CLI (`img`) built on top of [`sharp`](https://github.com/lovell/sharp) for resizing and converting image files or directories to WebP, AVIF, JPEG, PNG, GIF, or TIFF output. Requires Node.js 22.19 or later.
+A fast, safety-first Rust CLI (`img`) for inspecting, resizing, and converting image files or directories to WebP, AVIF, JPEG, PNG, GIF, or TIFF output. Distributed as standalone native binaries and thin platform npm packages (`optionalDependencies`).
 
 ## Features
 
@@ -8,7 +8,7 @@ A Node.js CLI (`img`) built on top of [`sharp`](https://github.com/lovell/sharp)
 - **Resizing and cropping**: Resize by width, height, or both using `inside`, `outside`, `cover`, `contain`, or `fill` fit modes, compass or smart (`entropy`, `attention`) crop anchors, background padding, alpha flattening, and opt-in upscaling.
 - **Batch directory processing**: Optimize single files or entire directory trees (`--recursive`) while mirroring subdirectory structure, excluding relative path prefixes (`--exclude`), and encoding images concurrently (`--concurrency`).
 - **Non-destructive file safety**: Preserves source files unless `--move` is set, skips existing destinations unless `--overwrite` is passed, rejects overlapping trees and output collisions before writing, ignores symlinks, and stages writes atomically.
-- **Dry runs and automation**: Preview planned destinations without writing files (`--dry-run`), emit structured per-image JSON reports (`--json`), strip or preserve metadata (`--metadata`), and generate shell completions (`--completions`).
+- **Dry runs and automation**: Preview planned destinations without writing files (`--dry-run`), inspect image headers (`img inspect --json`), emit structured per-image JSON reports (`--json`, `--summary-json`, `--json-schema`), skip outputs that are not smaller (`--only-smaller`), strip or preserve metadata (`--metadata`), and generate shell completions (`img completions bash`).
 
 ## Install
 
@@ -52,9 +52,7 @@ Add `--width`, `--height`, or both to resize the primary output using the config
 
 Without `--upscale`, a variant width larger than the auto-oriented source width fails without writing that variant. Valid outputs still complete, and the command exits with code 1. Dry runs also check this limit and write nothing.
 
-If the output directory is missing, the CLI asks whether to create it (default: yes). Declining cancels optimization without writing files. It prompts once; missing parents and mirrored subdirectories are created automatically after confirmation. Dry runs and inputs with no matching images do not prompt or create directories.
-
-For unattended commands, pass `--yes` (or `-y`) to create the output directory without prompting, or create it first (for example, `mkdir -p ./optimized`). Prompts go to stderr so `--json` keeps stdout machine-readable. Closed input without an answer cancels the command.
+Missing output directories and mirrored subdirectories are created automatically without prompting (`--yes` / `-y` is kept as a no-op alias for backward compatibility). Dry runs and inputs with no matching images do not create directories. Multiple input files or directories can be passed positionally (`img optimize a.jpg b.png -o ./optimized`) or via repeatable `-s`/`--source`.
 
 Archive originals after optimization:
 
@@ -80,11 +78,17 @@ Preview planned destinations as JSON without writing files:
 img optimize -s ./assets -o ../optimized --recursive --dry-run --json
 ```
 
+Inspect image dimensions, format, alpha, orientation, and metadata:
+
+```sh
+img inspect ./photo.jpg ./logo.png --json
+```
+
 Inspect CLI help and generate shell completions:
 
 ```sh
 img optimize --help
-img --completions bash
+img completions bash
 ```
 
 ## Format support
@@ -110,11 +114,9 @@ GIF output uses the same independent frame transforms as WebP. GIF palette quant
 
 ## Animation
 
-Animated GIF and WebP inputs retain all frames, frame delays, and the loop count when converted to GIF or WebP, including resized outputs and `--sizes` variants. Animation timing is preserved without `--metadata`. Resizing processes each frame independently so neighboring frames cannot blend. Fit, crop position, transparency, flattening, and optional metadata retention apply to each frame.
+Animated GIF inputs retain all frames, frame delays, and the loop count when converted to GIF, including resized outputs and `--sizes` variants. Resizing processes each raw RGBA frame independently so neighboring frames cannot blend. GIF accepts delays from 10 to 65530 milliseconds in multiples of 10 and loop counts up to 65535. Animated WebP inputs and outputs are not supported.
 
-WebP rejects frame delays outside 11 to 65535 milliseconds, including 10 ms delays that its encoder would change to 100 ms. GIF accepts delays from 10 to 65530 milliseconds in multiples of 10. Other delays are rejected before writes. Loop counts above 65535 are rejected because Sharp cannot encode them.
-
-Animated inputs cannot be converted to AVIF, JPEG, PNG, or TIFF. The CLI reports a failed job and exits with code 1, including for `--dry-run`. Existing output files remain untouched on rejection, even with `--overwrite`. Animated inputs with EXIF orientation other than 1 must have their frame orientation normalized before conversion. Still images retain automatic EXIF rotation.
+Animated GIF inputs cannot be converted to WebP, AVIF, JPEG, PNG, or TIFF. The CLI reports a failed job and exits with code 1, including for `--dry-run`. Existing output files remain untouched on rejection, even with `--overwrite`. Animated inputs with orientation other than 1 must have their frame orientation normalized before conversion. Still images retain automatic EXIF rotation.
 
 Multipage documents such as TIFF convert only the first page.
 
@@ -145,26 +147,23 @@ Multipage documents such as TIFF convert only the first page.
 | `--concurrency`   | CPU-based | Maximum concurrent file workflows (minimum `1`); default described below.                                           |
 | `--overwrite`     | `false`   | Replace existing output files instead of skipping them.                                                             |
 | `--dry-run`       | `false`   | Preview planned outputs without encoding source images or writing files.                                            |
+| `--only-smaller`  | `false`   | Skip writing outputs that are not smaller than the source file.                                                     |
+| `--palette`       | `false`   | Enable indexed palette quantization for PNG output.                                                                 |
+| `--progressive`   | `false`   | Enable progressive encoding for JPEG output.                                                                        |
+| `--density`       | `72`      | Rasterization density (DPI) for vector inputs such as SVG.                                                          |
 | `--summary-json`  | `false`   | Print `{ "results": [...], "summary": {...} }` as JSON. Overrides `--json`.                                         |
-| `--yes`, `-y`     | `false`   | Create a missing output directory without prompting.                                                                |
-| `--json`          | `false`   | Print per-image results as a JSON array to stdout.                                                                  |
+| `--json-schema`   | `false`   | Print the JSON Schema for `--summary-json` output and exit.                                                         |
+| `--yes`, `-y`     | `false`   | Deprecated no-op kept for backward compatibility; missing output directories are auto-created.                      |
+| `--json`          | `false`   | Print per-image results as a JSON array to stdout (pre-flight errors emit `{ "error": "..." }` JSON).               |
 
 By default, the CLI processes images concurrently using 75% of the available CPU
 cores, rounded down to at least one image. Set `--concurrency` to override this
 limit. Higher concurrency can increase peak memory use; use a lower value for
 large images or limited memory.
 
-## Startup and repeated commands
+## Performance
 
-Help, version, and shell completion commands do not load Sharp or the image-processing code. Image conversion still starts a fresh Node process on each invocation. Process a directory in one command to share initialization across its images.
-
-For repeated invocations, Node's compile cache can reduce JavaScript startup work. It is opt-in because the first invocation can be slower. On a POSIX shell, reuse the same cache directory across commands:
-
-```sh
-NODE_COMPILE_CACHE=/tmp/img-code-cache img optimize -s ./assets -o ../optimized --yes
-```
-
-This caches compiled JavaScript, not image results. Every image is still processed. Performance depends on Node version and workload; code changes or an empty cache require compilation again.
+`img` is a compiled native Rust binary with ~1–2 ms startup latency. Still WebP decoding and default `--effort 0..=4` encoding run on an adapted safe-Rust + Google Highway SIMD WebP codec (`img-webp`), while `--effort 5..=6` falls back to `libwebp` (`thread_level = 1`). Image resizing uses `fast_image_resize` SIMD with premultiplied alpha.
 
 ## Size reports
 

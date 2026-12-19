@@ -1,18 +1,23 @@
 # Image Optimizer CLI
 
-This is an Effect-native command-line interface (CLI) tool designed to optimize images for applications. It supports various image formats including JPEG, PNG, GIF, and SVG, and provides options for resizing, compressing, and converting images to different formats.
+This is a Rust command-line interface (CLI) tool (`img`) designed to optimize images for applications and coding agents. It supports JPEG, PNG, WebP, AVIF, TIFF, GIF, and SVG inputs with Highway-accelerated WebP encoding, SIMD resizing, and strict file-safety invariants.
 
 ## Tooling
 
-This project uses [`vite-plus`](https://viteplus.dev/llms.txt) as our unified toolchain.
+- Rust workspace (`crates/*`) for the CLI binary, safety engine, pipeline, and codecs.
+- [`vite-plus`](https://viteplus.dev/llms.txt) (`vp`) for the black-box CLI parity tests (`tests/cli.test.ts`), benchmark driver (`tools/bench/`), and repo JS/TS checks.
 
 ## Verification
 
 After making code changes and before handing back to the user, run the following command(s) to verify the codebase:
 
 ```bash
-vp check # Lints, Formats, and Typechecks
-vp test # Runs the test suite - only run if you made changes that affect application behavior
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --bin img
+vp check # Lints, Formats, and Typechecks TS test/bench files
+vp test # Runs the black-box CLI parity suite against target/release/img
 ```
 
 ## Pull Requests

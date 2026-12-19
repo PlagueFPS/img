@@ -1,0 +1,27 @@
+[package]
+name = "img-codecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gif.workspace = true
+img-core = { path = "../img-core" }
+img-parts.workspace = true
+img-webp = { path = "../img-webp" }
+jpeg-encoder.workspace = true
+kamadak-exif.workspace = true
+oxideav-avif.workspace = true
+png.workspace = true
+quantette.workspace = true
+ravif.workspace = true
+resvg.workspace = true
+rgb.workspace = true
+thiserror.workspace = true
+tiff.workspace = true
+webp.workspace = true
+zune-jpeg.workspace = true
+
+[lints]
+workspace = true

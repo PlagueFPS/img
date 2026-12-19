@@ -1,0 +1,46 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/plaguefps/image-optimizer"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+fast_image_resize = "6.2"
+gif = "0.14"
+img-parts = "0.4"
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+kamadak-exif = "0.6"
+oxideav-avif = "0.0.20"
+png = { version = "0.18", features = ["zlib-rs"] }
+quantette = { version = "0.6", default-features = false, features = ["kmeans", "threads"] }
+ravif = { version = "0.13", default-features = false, features = ["threading"] }
+rayon = "1"
+resvg = "0.51"
+rgb = "0.8"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tiff = "0.11"
+webp = { version = "0.3", default-features = false }
+zune-jpeg = "0.5"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"

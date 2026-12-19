@@ -12,8 +12,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  rust:
+    name: Rust Check, Test & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --bin img
+
+      - name: Upload release binary for CLI tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: img-linux-x64-ci
+          path: target/release/img
+          if-no-files-found: error
+
   ci:
-    name: Check, Build & Test
+    name: JS Check & CLI Parity Tests
+    needs: rust
     strategy:
       matrix:
         node: [22.19.0, 24]
@@ -22,6 +58,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download built Rust binary
+        uses: actions/download-artifact@v4
+        with:
+          name: img-linux-x64-ci
+          path: target/release
+
+      - name: Mark binary executable
+        run: chmod +x target/release/img
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -41,8 +86,5 @@ jobs:
       - name: Run check (vp check)
         run: vp check
 
-      - name: Build library (vp pack)
-        run: vp pack
-
-      - name: Run tests (vp test)
+      - name: Run CLI parity tests (vp test)
         run: vp test
