@@ -34,11 +34,5 @@
       }
     ]
   },
-  "include": [
-    "src/**/*.ts",
-    "tests/**/*.ts",
-    "vite.config.ts",
-    "tools/bench/**/*.ts",
-    ".agents/skills/verify-image-optimizer/scripts/**/*.ts"
-  ]
+  "include": ["src/**/*.ts", "tests/**/*.ts", "vite.config.ts", "tools/bench/**/*.ts"]
 }
