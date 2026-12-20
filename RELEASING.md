@@ -1,7 +1,7 @@
 # Release the CLI
 
 Merging the release PR publishes. When the `package.json` version changes on `main`,
-**Rust Release** (`.github/workflows/rust-release.yml`) runs CI, builds every
+**Rust Release** (`.github/workflows/publish.yml`) runs CI, builds every
 platform, publishes the npm packages, and creates the GitHub Release and its tag.
 Other merges to `main` only update the draft release PR.
 
@@ -62,7 +62,7 @@ cat > "$dir/package.json" <<JSON
 }
 JSON
 npm publish "$dir" --access public --tag stage
-npm trust github "$pkg" --file rust-release.yml --repo PlagueFPS/img --allow-publish
+npm trust github "$pkg" --file publish.yml --repo PlagueFPS/img --allow-publish
 ```
 
 npm expires a new trusted publisher that has no successful publish within 2 days,
