@@ -31,19 +31,21 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             # The runner's glibc is the oldest one the binary runs on, so pin it.
             os: ubuntu-24.04
+            cxx: g++-14
             bin_name: img
             archive_ext: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            cxx: g++-14
             bin_name: img
             archive_ext: tar.gz
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-26
             bin_name: img
             archive_ext: tar.gz
             macosx_deployment_target: "11.0"
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-26-intel
             bin_name: img
             archive_ext: tar.gz
             macosx_deployment_target: "11.0"
@@ -59,6 +61,17 @@ jobs:
       - name: Set release version
         shell: bash
         run: echo "RELEASE_VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
+      # The vendored WebP encoder passes lambda parameters to consteval functions, which
+      # the default GCC 13 and Clang 18 on Ubuntu 24.04 reject.
+      - name: Use a newer GCC for C++
+        if: matrix.cxx
+        shell: bash
+        env:
+          CXX_OVERRIDE: ${{ matrix.cxx }}
+        run: |
+          "$CXX_OVERRIDE" --version
+          echo "CXX=$CXX_OVERRIDE" >> "$GITHUB_ENV"
 
       # MSVC rejects the dispatch templates in img-highway. Visual Studio's own Clang
       # matches its C++ headers, unlike the standalone LLVM on the runner.
