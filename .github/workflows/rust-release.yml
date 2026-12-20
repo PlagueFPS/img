@@ -2,25 +2,80 @@ name: Rust Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
-        description: "Release semver version (for example, 0.4.0)"
-        required: true
+        description: "Optional expected package.json version (for example, 0.4.0)"
+        required: false
         type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: rust-release-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
+  prepare:
+    name: Determine release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.version.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine release version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { execFileSync } from "node:child_process";
+          import { appendFileSync, readFileSync, readdirSync } from "node:fs";
+
+          const { version } = JSON.parse(readFileSync("package.json", "utf8"));
+          const expected = process.env.EXPECTED_VERSION.replace(/^v/, "");
+          if (expected) assert.equal(expected, version, "Requested version must match package.json");
+
+          let release = true;
+          if (process.env.EVENT_NAME === "push") {
+            const previous = execFileSync("git", ["show", `${process.env.BEFORE_SHA}:package.json`], { encoding: "utf8" });
+            release = JSON.parse(previous).version !== version;
+          }
+
+          if (release) {
+            // Empty changesets carry no release entry, so they do not block publishing.
+            const pending = readdirSync(".changeset").filter(
+              (file) =>
+                file.endsWith(".md") &&
+                file !== "README.md" &&
+                !/^---\s*\n\s*---/.test(readFileSync(`.changeset/${file}`, "utf8")),
+            );
+            assert.deepEqual(pending, [], "Merge the release PR before publishing");
+            assert.ok(readFileSync("CHANGELOG.md", "utf8").includes(`\n## ${version}\n`), "Version must have a changelog entry");
+          }
+
+          appendFileSync(process.env.GITHUB_OUTPUT, `release=${release}\nversion=${version}\n`);
+          console.log(release ? `Releasing ${version}` : `No version change (${version}), nothing to release`);
+          JS
+
+  verify:
+    name: Verify
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build (${{ matrix.target }})
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -58,25 +113,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Determine release version
-        id: version
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            VERSION="${INPUT_VERSION#v}"
-          else
-            VERSION="${REF_NAME#v}"
-          fi
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release version: $VERSION" >&2
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -96,16 +132,22 @@ jobs:
       - name: Smoke-test native binary
         if: matrix.native
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
-          "$BIN" --version
+          ACTUAL="$("$BIN" --version | tr -d '\r')"
+          if [ "$ACTUAL" != "img $RELEASE_VERSION" ]; then
+            echo "Expected img $RELEASE_VERSION, got $ACTUAL" >&2
+            exit 1
+          fi
           "$BIN" optimize --help
 
       - name: Stage binary and standalone archive (Unix)
         if: matrix.archive_ext == 'tar.gz'
         shell: bash
         env:
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           TARGET: ${{ matrix.target }}
           BIN_NAME: ${{ matrix.bin_name }}
         run: |
@@ -136,7 +178,7 @@ jobs:
         if: matrix.archive_ext == 'zip'
         shell: pwsh
         env:
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           TARGET: ${{ matrix.target }}
           BIN_NAME: ${{ matrix.bin_name }}
         run: |
@@ -174,8 +216,11 @@ jobs:
 
   release:
     name: Publish npm & GitHub Release
-    needs: build
+    needs: [prepare, verify, build]
     runs-on: ubuntu-latest
+    concurrency:
+      group: npm-publish
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write
@@ -190,25 +235,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-
-      - name: Determine release version
-        id: version
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            VERSION="${INPUT_VERSION#v}"
-          else
-            VERSION="${REF_NAME#v}"
-          fi
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release version: $VERSION" >&2
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Download built binaries
         uses: actions/download-artifact@v4
@@ -235,7 +261,7 @@ jobs:
       - name: Stage npm packages
         shell: bash
         env:
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           node scripts/stage-npm-packages.mjs \
             --version "$RELEASE_VERSION" \
@@ -245,7 +271,7 @@ jobs:
       - name: Publish platform packages and wrapper to npm
         shell: bash
         env:
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           node --input-type=module <<'JS'
           import { execFileSync } from "node:child_process";
@@ -290,7 +316,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           TAG="v$RELEASE_VERSION"
           ASSETS=(

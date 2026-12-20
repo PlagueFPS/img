@@ -3,6 +3,7 @@ name: CI
 on:
   pull_request:
   workflow_dispatch:
+  workflow_call:
   push:
     branches:
       - main
@@ -27,6 +28,9 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Check Cargo version matches package.json
+        run: node scripts/sync-cargo-version.mjs --check
 
       - name: Check formatting
         run: cargo fmt --all -- --check
