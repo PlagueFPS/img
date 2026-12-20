@@ -40,12 +40,13 @@ Archive originals after all outputs for a file succeed:
 img optimize ./assets -o ../optimized --move ../originals --recursive
 ```
 
-Preview planned writes as JSON, inspect image metadata, or generate shell completions:
+Preview planned writes as JSON, inspect image metadata, generate shell completions, or upgrade the binary:
 
 ```sh
 img optimize ./assets -o ../optimized --recursive --dry-run --summary-json
 img inspect ./photo.jpg ./logo.png --json
 img completions bash
+img upgrade
 ```
 
 ## Formats
