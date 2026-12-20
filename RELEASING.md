@@ -29,6 +29,9 @@ breaking changes. For changes with no user-facing effect, run
 4. Confirm **Rust Release** succeeded and that npm and GitHub Releases both show
    the new version.
 
+Pull requests that touch native code also run **Release builds**, which builds and
+tests every released platform without publishing.
+
 To publish a version that is already on `main` but was never released, open
 **Actions > Rust Release > Run workflow** and select `main`. The optional version
 input must match `package.json`. Pending non-empty changesets block publication.
@@ -45,24 +48,11 @@ so there is no `NPM_TOKEN` secret. Every package needs its own trusted publisher
 - `@plaguefps/img-darwin-x64`
 - `@plaguefps/img-win32-x64-msvc`
 
-A package must exist before it can have a trusted publisher. When adding a platform,
-first publish a placeholder from your own account. You need npm 11.15.0 or later,
-2FA enabled, and `npm login`. For example:
+When adding a platform, set up its trusted publisher before the first release that
+includes it. You need npm 11.15.0 or later, 2FA enabled, and `npm login`:
 
 ```sh
-pkg=@plaguefps/img-linux-x64-gnu
-dir="$(mktemp -d)"
-cat > "$dir/package.json" <<JSON
-{
-  "name": "$pkg",
-  "version": "0.0.0-stage",
-  "description": "Placeholder for a native @plaguefps/img binary.",
-  "license": "MIT",
-  "repository": { "type": "git", "url": "git+https://github.com/PlagueFPS/img.git" }
-}
-JSON
-npm publish "$dir" --access public --tag stage
-npm trust github "$pkg" --file publish.yml --repo PlagueFPS/img --allow-publish
+npm trust github @plaguefps/img-linux-x64-gnu --file publish.yml --repo PlagueFPS/img --allow-publish
 ```
 
 npm expires a new trusted publisher that has no successful publish within 2 days,

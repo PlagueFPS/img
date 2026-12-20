@@ -1,0 +1,176 @@
+name: Release builds
+
+# Rust Release calls this to build a release. Pull requests that touch native code
+# run it too, so a platform that does not build is found before a release.
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/build.yml"
+      - ".github/workflows/publish.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-builds-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            # The runner's glibc is the oldest one the binary runs on, so pin it.
+            os: ubuntu-24.04
+            bin_name: img
+            archive_ext: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            # GCC rejects the NEON tables in img-highway.
+            cxx: clang++
+            bin_name: img
+            archive_ext: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-15
+            bin_name: img
+            archive_ext: tar.gz
+            macosx_deployment_target: "11.0"
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            bin_name: img
+            archive_ext: tar.gz
+            macosx_deployment_target: "11.0"
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            # MSVC rejects the dispatch templates in img-highway.
+            cxx: clang-cl
+            bin_name: img.exe
+            archive_ext: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set release version and C++ compiler
+        shell: bash
+        env:
+          CXX_OVERRIDE: ${{ matrix.cxx }}
+        run: |
+          echo "RELEASE_VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+          if [ -n "$CXX_OVERRIDE" ]; then
+            "$CXX_OVERRIDE" --version
+            echo "CXX=$CXX_OVERRIDE" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin img
+
+      - name: Smoke-test binary
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          ACTUAL="$("$BIN" --version | tr -d '\r')"
+          if [ "$ACTUAL" != "img $RELEASE_VERSION" ]; then
+            echo "Expected img $RELEASE_VERSION, got $ACTUAL" >&2
+            exit 1
+          fi
+          "$BIN" optimize tests/fixtures/test.jpg tests/fixtures/test2.png --output "$RUNNER_TEMP/smoke" --format webp -y
+          test -s "$RUNNER_TEMP/smoke/test.webp"
+          test -s "$RUNNER_TEMP/smoke/test2.webp"
+
+      - name: Test codecs on this platform
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
+        run: cargo test --release --locked --target "${{ matrix.target }}" -p img-highway -p img-webp -p img-codecs -p img-pipeline
+
+      - name: Stage binary and standalone archive (Unix)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          mkdir -p "artifacts/bins/$TARGET" "artifacts/archives"
+          cp "target/$TARGET/release/$BIN_NAME" "artifacts/bins/$TARGET/$BIN_NAME"
+          chmod 755 "artifacts/bins/$TARGET/$BIN_NAME"
+
+          STAGE_DIR="$RUNNER_TEMP/img-v$RELEASE_VERSION-$TARGET"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/THIRD_PARTY_LICENSES"
+          cp "artifacts/bins/$TARGET/$BIN_NAME" "$STAGE_DIR/$BIN_NAME"
+          cp LICENSE "$STAGE_DIR/LICENSE"
+          cp crates/img-webp/LICENSE "$STAGE_DIR/THIRD_PARTY_LICENSES/img-webp-LICENSE"
+          cp crates/img-highway/LICENSE "$STAGE_DIR/THIRD_PARTY_LICENSES/img-highway-LICENSE"
+
+          ARCHIVE="img-v$RELEASE_VERSION-$TARGET.tar.gz"
+          tar -czf "artifacts/archives/$ARCHIVE" -C "$RUNNER_TEMP" "img-v$RELEASE_VERSION-$TARGET"
+          (
+            cd artifacts/archives
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+            else
+              shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+            fi
+          )
+
+      - name: Stage binary and standalone archive (Windows)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "artifacts/bins/$env:TARGET" | Out-Null
+          New-Item -ItemType Directory -Force -Path "artifacts/archives" | Out-Null
+          Copy-Item "target/$env:TARGET/release/$env:BIN_NAME" "artifacts/bins/$env:TARGET/$env:BIN_NAME"
+
+          $stageDir = Join-Path $env:RUNNER_TEMP "img-v$env:RELEASE_VERSION-$env:TARGET"
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "THIRD_PARTY_LICENSES") | Out-Null
+          Copy-Item "artifacts/bins/$env:TARGET/$env:BIN_NAME" (Join-Path $stageDir $env:BIN_NAME)
+          Copy-Item "LICENSE" (Join-Path $stageDir "LICENSE")
+          Copy-Item "crates/img-webp/LICENSE" (Join-Path $stageDir "THIRD_PARTY_LICENSES/img-webp-LICENSE")
+          Copy-Item "crates/img-highway/LICENSE" (Join-Path $stageDir "THIRD_PARTY_LICENSES/img-highway-LICENSE")
+
+          $archiveName = "img-v$env:RELEASE_VERSION-$env:TARGET.zip"
+          $archivePath = Join-Path "artifacts/archives" $archiveName
+          Compress-Archive -Path $stageDir -DestinationPath $archivePath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          "$hash  $archiveName`n" | Set-Content -NoNewline -Encoding ascii (Join-Path "artifacts/archives" "$archiveName.sha256")
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: artifacts/bins
+          if-no-files-found: error
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: artifacts/archives
+          if-no-files-found: error
