@@ -33,7 +33,7 @@
     "typecheck": "effect-tsgo tsc --noEmit",
     "postinstall": "node tools/postinstall.mjs",
     "changeset": "changeset",
-    "version-packages": "changeset version && pnpm install --lockfile-only"
+    "version-packages": "changeset version && node scripts/sync-cargo-version.mjs && vp fmt CHANGELOG.md && pnpm install --lockfile-only"
   },
   "devDependencies": {
     "@changesets/cli": "^3.0.3",

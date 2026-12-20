@@ -7,7 +7,7 @@ Use patch for compatible fixes and minor for new features. While the package is
 below 1.0, use minor for breaking CLI changes and describe migration steps in the
 changeset. After 1.0, use major for breaking changes.
 
-Documentation and development-only changes do not need a changeset.
+For changes with no user-facing effect, run `pnpm changeset add --empty`.
 
 The release PR collects pending changes and updates the version and changelog.
-Merging it does not publish. See [the release guide](../RELEASING.md).
+Merging it publishes the new version. See [the release guide](../RELEASING.md).
