@@ -237,8 +237,36 @@ fn run_single_job(
     )
 }
 
+/// Creates the file that is later renamed into place. Temporary files are private by
+/// default, so this gives it the permissions of `like`, or those of any new file.
+#[cfg(unix)]
+fn staging_file(parent: &Path, like: Option<&fs::Metadata>) -> std::io::Result<NamedTempFile> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = like.map_or(0o666, |metadata| metadata.permissions().mode() & 0o777);
+    let permissions = fs::Permissions::from_mode(mode);
+    // The umask applies here, so the file never starts out more open than `mode`.
+    let tmp = tempfile::Builder::new()
+        .permissions(permissions.clone())
+        .tempfile_in(parent)?;
+    if like.is_some() {
+        // Restore what the umask removed. Some filesystems have no modes to set, which
+        // is no reason to fail: the file is then at most too private.
+        let _ = tmp.as_file().set_permissions(permissions);
+    }
+    Ok(tmp)
+}
+
+#[cfg(not(unix))]
+fn staging_file(parent: &Path, _like: Option<&fs::Metadata>) -> std::io::Result<NamedTempFile> {
+    NamedTempFile::new_in(parent)
+}
+
 fn write_atomic(parent: &Path, dest: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
-    let mut tmp = NamedTempFile::new_in(parent)
+    let replaced = fs::symlink_metadata(dest)
+        .ok()
+        .filter(|metadata| overwrite && metadata.is_file());
+    let mut tmp = staging_file(parent, replaced.as_ref())
         .map_err(|e| format!("Failed to create staging file in {}: {e}", parent.display()))?;
     tmp.write_all(bytes)
         .map_err(|e| format!("Failed to write staging file for {}: {e}", dest.display()))?;
@@ -284,22 +312,25 @@ fn relocate_source(source: &Path, archive: &Path) -> RelocationStatus {
         ));
     }
 
-    let mut tmp = match NamedTempFile::new_in(parent) {
-        Ok(tmp) => tmp,
-        Err(err) => {
-            return fail(format!(
-                "Failed to create archive staging file in {}: {err}",
-                parent.display()
-            ));
-        }
-    };
-
     let mut src_file = match fs::File::open(source) {
         Ok(file) => file,
         Err(err) => {
             return fail(format!(
                 "Failed to open source {} for archival: {err}",
                 source.display()
+            ));
+        }
+    };
+
+    let staging = src_file
+        .metadata()
+        .and_then(|metadata| staging_file(parent, Some(&metadata)));
+    let mut tmp = match staging {
+        Ok(tmp) => tmp,
+        Err(err) => {
+            return fail(format!(
+                "Failed to create archive staging file in {}: {err}",
+                parent.display()
             ));
         }
     };
