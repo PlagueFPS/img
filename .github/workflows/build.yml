@@ -35,8 +35,6 @@ jobs:
             archive_ext: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            # GCC rejects the NEON tables in img-highway.
-            cxx: clang++
             bin_name: img
             archive_ext: tar.gz
           - target: aarch64-apple-darwin
@@ -51,8 +49,6 @@ jobs:
             macosx_deployment_target: "11.0"
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            # MSVC rejects the dispatch templates in img-highway.
-            cxx: clang-cl
             bin_name: img.exe
             archive_ext: zip
 
@@ -60,16 +56,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set release version and C++ compiler
+      - name: Set release version
         shell: bash
-        env:
-          CXX_OVERRIDE: ${{ matrix.cxx }}
+        run: echo "RELEASE_VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
+      # MSVC rejects the dispatch templates in img-highway. Visual Studio's own Clang
+      # matches its C++ headers, unlike the standalone LLVM on the runner.
+      - name: Use Visual Studio's Clang for C++
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          echo "RELEASE_VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
-          if [ -n "$CXX_OVERRIDE" ]; then
-            "$CXX_OVERRIDE" --version
-            echo "CXX=$CXX_OVERRIDE" >> "$GITHUB_ENV"
-          fi
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $clang = & $vswhere -latest -products * -find "VC\Tools\Llvm\x64\bin\clang-cl.exe" | Select-Object -First 1
+          if (-not $clang) { throw "Visual Studio's clang-cl was not found" }
+          & $clang --version
+          Split-Path $clang | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "CXX=clang-cl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
