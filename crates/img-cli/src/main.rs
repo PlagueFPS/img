@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod upgrade;
+
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,6 +14,7 @@ use img_core::{
     dedupe_sizes, execute, plan, summarize, system_default_concurrency,
 };
 use img_pipeline::PipelineProcessor;
+use upgrade::{UpgradeOptions, UpgradeReport, UpgradeStatus};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -32,6 +35,8 @@ enum Commands {
     Inspect(InspectArgs),
     /// Generate shell completion scripts.
     Completions(CompletionsArgs),
+    /// Download and install the latest release binary.
+    Upgrade(UpgradeArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -277,6 +282,29 @@ struct CompletionsArgs {
     /// Target shell.
     #[arg(value_enum)]
     shell: Shell,
+}
+
+#[derive(Debug, Args)]
+struct UpgradeArgs {
+    /// Install a specific release version (e.g. 0.4.0 or v0.4.0) instead of latest.
+    #[arg(long = "version", value_name = "VERSION")]
+    version: Option<String>,
+
+    /// Check if an update is available without downloading or replacing the binary.
+    #[arg(long = "check")]
+    check: bool,
+
+    /// Reinstall even if already on the target version.
+    #[arg(long = "force")]
+    force: bool,
+
+    /// Emit JSON output on stdout.
+    #[arg(long = "json")]
+    json: bool,
+
+    /// Print the JSON Schema for upgrade output and exit.
+    #[arg(long = "json-schema")]
+    json_schema: bool,
 }
 
 fn parse_sizes(raw: Option<&str>) -> Result<Vec<u32>, CoreError> {
@@ -527,13 +555,72 @@ fn run_completions(args: &CompletionsArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_upgrade_command(args: &UpgradeArgs) -> ExitCode {
+    if args.json_schema {
+        let schema = schemars::schema_for!(UpgradeReport);
+        match serde_json::to_string_pretty(&schema) {
+            Ok(json) => {
+                println!("{json}");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => return emit_error(&err.to_string(), false),
+        }
+    }
+
+    let options = UpgradeOptions {
+        requested_version: args.version.clone(),
+        check_only: args.check,
+        force: args.force,
+    };
+
+    let report = match upgrade::run_upgrade(&options) {
+        Ok(report) => report,
+        Err(err) => return emit_error(&err.to_string(), args.json),
+    };
+
+    if args.json {
+        match serde_json::to_string(&report) {
+            Ok(json) => println!("{json}"),
+            Err(err) => return emit_error(&err.to_string(), true),
+        }
+    } else {
+        match report.status {
+            UpgradeStatus::UpToDate => {
+                println!("Already up to date (img {}).", report.current_version);
+            }
+            UpgradeStatus::UpdateAvailable => {
+                println!(
+                    "Update available: {} -> {} (target: {}). Run `img upgrade` to install.",
+                    report.current_version, report.target_version, report.target
+                );
+            }
+            UpgradeStatus::Upgraded => {
+                println!(
+                    "Upgraded img {} -> {} ({})",
+                    report.current_version,
+                    report.target_version,
+                    report.binary_path.display()
+                );
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let processor = PipelineProcessor::new();
 
     match cli.command {
-        Commands::Optimize(args) => run_optimize(args, &processor),
-        Commands::Inspect(args) => run_inspect(&args, &processor),
+        Commands::Optimize(args) => {
+            let processor = PipelineProcessor::new();
+            run_optimize(args, &processor)
+        }
+        Commands::Inspect(args) => {
+            let processor = PipelineProcessor::new();
+            run_inspect(&args, &processor)
+        }
         Commands::Completions(args) => run_completions(&args),
+        Commands::Upgrade(args) => run_upgrade_command(&args),
     }
 }

@@ -12,10 +12,20 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 clap_complete.workspace = true
+flate2.workspace = true
 img-core = { path = "../img-core" }
 img-pipeline = { path = "../img-pipeline" }
 schemars.workspace = true
+self-replace.workspace = true
+semver.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

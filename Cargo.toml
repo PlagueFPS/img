@@ -12,6 +12,7 @@ repository = "https://github.com/plaguefps/image-optimizer"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 fast_image_resize = "6.2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 gif = "0.14"
 img-parts = "0.4"
 jpeg-encoder = { version = "0.7", features = ["simd"] }
@@ -24,12 +25,18 @@ rayon = "1"
 resvg = "0.51"
 rgb = "0.8"
 schemars = "1"
+self-replace = "1"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 tiff = "0.11"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 webp = { version = "0.3", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 zune-jpeg = "0.5"
 
 [workspace.lints.rust]
