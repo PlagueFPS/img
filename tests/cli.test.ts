@@ -1,5 +1,6 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -1320,6 +1321,43 @@ test.concurrent("single-file input, multi-input positional args, and self-overwr
   expect(selfRes.status).toBe(1);
   expect(decodeError(selfRes.stdout).error).toContain("replace an original");
   expectBytesEqual(readFileSync(fileB), originalB);
+});
+
+test("new outputs follow the umask, while overwritten and archived files keep their permissions", () => {
+  const input = join(root, "permissions-input");
+  const output = join(root, "permissions-output");
+  const archive = join(root, "permissions-archive");
+  const original = join(input, "photo.png");
+  const converted = join(output, "photo.webp");
+  const modeOf = (path: string) => (statSync(path).mode & 0o777).toString(8);
+
+  const runWithUmask = (umask: string, ...args: ReadonlyArray<string>) =>
+    spawnSync(
+      "sh",
+      ["-c", `umask ${umask}; exec "$@"`, "sh", bin, "optimize", original, "-o", output, ...args],
+      { encoding: "utf8" },
+    ).status;
+
+  mkdirSync(input);
+  copyFileSync(resolve("tests/fixtures/test2.png"), original);
+
+  expect(runWithUmask("022", "--format", "webp")).toBe(0);
+  expect(modeOf(converted)).toBe("644");
+
+  rmSync(converted);
+  expect(runWithUmask("027", "--format", "webp")).toBe(0);
+  expect(modeOf(converted)).toBe("640");
+
+  for (const mode of [0o600, 0o664]) {
+    chmodSync(converted, mode);
+    expect(runWithUmask("022", "--format", "webp", "--overwrite")).toBe(0);
+    expect(modeOf(converted)).toBe(mode.toString(8));
+  }
+
+  chmodSync(original, 0o464);
+  expect(runWithUmask("022", "--format", "webp", "--overwrite", "--move", archive)).toBe(0);
+  expect(existsSync(original)).toBe(false);
+  expect(modeOf(join(archive, "photo.png"))).toBe("464");
 });
 
 test.concurrent("overwrite replaces existing output only when requested and dry-run writes nothing", async () => {
