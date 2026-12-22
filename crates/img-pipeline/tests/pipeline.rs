@@ -444,3 +444,67 @@ fn inspect_repo_fixtures() {
     assert!(!png_info.animated);
     assert_eq!(png_info.frame_count, 1);
 }
+
+#[test]
+fn notice_explains_only_outputs_limited_by_missing_upscale() {
+    let dir = TempDir::new().unwrap();
+    let src = write_png(
+        dir.path(),
+        "small.png",
+        80,
+        40,
+        &solid_rgba(80, 40, [1, 2, 3, 255]),
+        &ImageMetadata::default(),
+    );
+
+    let notice = |width, height, fit, upscale| {
+        let mut config = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
+        config.width = width;
+        config.height = height;
+        config.fit = fit;
+        config.upscale = upscale;
+        let job = Job {
+            source: src.clone(),
+            output: dir.path().join("out/small.webp"),
+            archive: None,
+            resize: ResizeSpec::Configured,
+        };
+        PipelineProcessor::new()
+            .validate_input(&job, &config)
+            .unwrap()
+            .notice
+    };
+
+    for (width, height, fit, expected) in [
+        (
+            200,
+            0,
+            FitMode::Inside,
+            "output is 80x40 because the source is too small for the requested width 200;",
+        ),
+        (
+            0,
+            90,
+            FitMode::Inside,
+            "output is 80x40 because the source is too small for the requested height 90;",
+        ),
+        (200, 200, FitMode::Inside, "output is 80x40"),
+        (200, 20, FitMode::Cover, "output is 80x20"),
+        (200, 20, FitMode::Fill, "output is 80x20"),
+        (
+            200,
+            200,
+            FitMode::Contain,
+            "image stays 80x40 inside the padding",
+        ),
+    ] {
+        let text = notice(width, height, fit, false).unwrap();
+        assert!(text.starts_with(expected), "{text}");
+        assert_eq!(notice(width, height, fit, true), None);
+    }
+
+    assert_eq!(notice(0, 0, FitMode::Inside, false), None);
+    assert_eq!(notice(80, 0, FitMode::Inside, false), None);
+    assert_eq!(notice(40, 0, FitMode::Inside, false), None);
+    assert_eq!(notice(200, 20, FitMode::Inside, false), None);
+}

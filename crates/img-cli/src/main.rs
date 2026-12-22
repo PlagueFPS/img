@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod display;
 mod upgrade;
 
 use std::io;
@@ -8,10 +9,11 @@ use std::process::ExitCode;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+use display::PathDisplay;
 use img_core::{
     CliErrorEnvelope, CoreError, FitMode, ImageProcessor, InspectResult, JobOutcome, JobResult,
     OptimizeConfig, OutputFormat, Position, RelocationStatus, ReportEnvelope, SizeMetrics,
-    dedupe_sizes, execute, plan, summarize, system_default_concurrency,
+    SkipReason, dedupe_sizes, execute, find_images, plan, summarize, system_default_concurrency,
 };
 use img_pipeline::PipelineProcessor;
 use upgrade::{UpgradeOptions, UpgradeReport, UpgradeStatus};
@@ -249,6 +251,10 @@ struct OptimizeArgs {
     #[arg(short = 'y', long = "yes")]
     yes: bool,
 
+    /// Print absolute paths instead of paths relative to the current directory. JSON paths are always absolute.
+    #[arg(long = "verbose")]
+    verbose: bool,
+
     /// Emit per-file JSON array on stdout.
     #[arg(long = "json")]
     json: bool,
@@ -264,9 +270,13 @@ struct OptimizeArgs {
 
 #[derive(Debug, Args)]
 struct InspectArgs {
-    /// Input image files to inspect.
+    /// Input image files or directories to inspect.
     #[arg(value_name = "INPUTS")]
     inputs: Vec<PathBuf>,
+
+    /// Inspect subdirectories of input directories recursively.
+    #[arg(long = "recursive")]
+    recursive: bool,
 
     /// Emit JSON output on stdout.
     #[arg(long = "json")]
@@ -357,39 +367,68 @@ fn format_metrics(metrics: &SizeMetrics) -> String {
     )
 }
 
-fn print_human_result(result: &JobResult) {
+fn print_human_result(result: &JobResult, paths: &PathDisplay) {
+    // Error messages name these files by absolute path.
+    let shorten = |error: &str| {
+        [
+            Some(&result.source),
+            Some(&result.output),
+            result.archive.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(error.to_owned(), |text, path| {
+            text.replace(&path.display().to_string(), &paths.show(path))
+        })
+    };
+
     let status = match &result.outcome {
         JobOutcome::Optimized { .. } => "optimized",
-        JobOutcome::Skipped => "skipped",
+        JobOutcome::Skipped { .. } => "skipped",
         JobOutcome::Planned => "planned",
         JobOutcome::Failed { .. } => "failed",
     };
 
-    let metrics_suffix = match &result.outcome {
+    let outcome_suffix = match &result.outcome {
         JobOutcome::Optimized { metrics, .. } => format!(" ({})", format_metrics(metrics)),
+        JobOutcome::Skipped {
+            reason: SkipReason::OutputExists,
+        } => " (output exists; use --overwrite to replace it)".to_owned(),
+        JobOutcome::Skipped {
+            reason: SkipReason::NotSmaller,
+        } => " (output would not be smaller than the source)".to_owned(),
         _ => String::new(),
     };
 
+    let notice_suffix = result
+        .notice
+        .as_ref()
+        .map_or_else(String::new, |notice| format!(" ({notice})"));
+
     let archive_suffix = match (&result.archive, &result.relocation) {
         (None, _) => String::new(),
-        (Some(archive), None) => format!(" (archive not moved: {})", archive.display()),
+        (Some(archive), None) => format!(" (archive not moved: {})", paths.show(archive)),
         (Some(archive), Some(RelocationStatus::Moved { .. })) => {
-            format!(" (archive moved: {})", archive.display())
+            format!(" (archive moved: {})", paths.show(archive))
         }
         (Some(archive), Some(RelocationStatus::Failed { error, .. })) => {
-            format!(" (archive failed: {}, {error})", archive.display())
+            format!(
+                " (archive failed: {}, {})",
+                paths.show(archive),
+                shorten(error)
+            )
         }
     };
 
     let error_suffix = match &result.outcome {
-        JobOutcome::Failed { error } => format!(" ({error})"),
+        JobOutcome::Failed { error } => format!(" ({})", shorten(error)),
         _ => String::new(),
     };
 
     println!(
-        "{status}: {} -> {}{metrics_suffix}{archive_suffix}{error_suffix}",
-        result.source.display(),
-        result.output.display()
+        "{status}: {} -> {}{outcome_suffix}{notice_suffix}{archive_suffix}{error_suffix}",
+        paths.show(&result.source),
+        paths.show(&result.output)
     );
 }
 
@@ -477,11 +516,12 @@ fn run_optimize(args: OptimizeArgs, processor: &(dyn ImageProcessor + Sync)) -> 
             Err(err) => return emit_error(&err.to_string(), true),
         }
     } else {
+        let paths = PathDisplay::new(args.verbose);
         for result in &results {
-            print_human_result(result);
+            print_human_result(result, &paths);
         }
         println!(
-            "Summary: {} optimized, {} skipped, {} planned, {} failed; {}. Completed writes only; input counted per output.",
+            "Summary: {} optimized, {} skipped, {} planned, {} failed; {}. Completed writes only; each source counted once.",
             summary.optimized,
             summary.skipped,
             summary.planned,
@@ -500,6 +540,28 @@ fn run_optimize(args: OptimizeArgs, processor: &(dyn ImageProcessor + Sync)) -> 
     }
 }
 
+/// Replaces each directory with the images inside it, keeping the order of the inputs.
+fn expand_inspect_inputs(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>, CoreError> {
+    let mut files = Vec::with_capacity(inputs.len());
+    for path in inputs {
+        if !path.is_dir() {
+            files.push(path.clone());
+            continue;
+        }
+        let images = find_images(path, recursive, &[])?;
+        if images.is_empty() {
+            let hint = if recursive {
+                ""
+            } else {
+                " Use --recursive to include subdirectories."
+            };
+            eprintln!("No supported images in {}.{hint}", path.display());
+        }
+        files.extend(images);
+    }
+    Ok(files)
+}
+
 fn run_inspect(args: &InspectArgs, processor: &dyn ImageProcessor) -> ExitCode {
     if args.json_schema {
         let schema = schemars::schema_for!(InspectResult);
@@ -516,8 +578,13 @@ fn run_inspect(args: &InspectArgs, processor: &dyn ImageProcessor) -> ExitCode {
         return emit_error("No input files provided for inspect.", args.json);
     }
 
-    let mut inspected = Vec::with_capacity(args.inputs.len());
-    for path in &args.inputs {
+    let inputs = match expand_inspect_inputs(&args.inputs, args.recursive) {
+        Ok(inputs) => inputs,
+        Err(err) => return emit_error(&err.to_string(), args.json),
+    };
+
+    let mut inspected = Vec::with_capacity(inputs.len());
+    for path in &inputs {
         match processor.inspect(path) {
             Ok(info) => inspected.push(info),
             Err(err) => return emit_error(&err.to_string(), args.json),

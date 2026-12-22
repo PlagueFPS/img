@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use img_core::{
     CoreError, ImageProcessor, InputInfo, InspectResult, Job, JobError, JobOutcome, JobResult,
     OptimizeConfig, OutputFormat, RelocationStatus, ReportEnvelope, ResizeSpec, SizeMetrics,
-    default_concurrency, execute, plan, summarize,
+    SkipReason, default_concurrency, execute, plan, summarize,
 };
 use tempfile::TempDir;
 
@@ -267,7 +267,12 @@ fn executor_atomic_write_overwrite_and_skip() {
     // Second run without overwrite skips
     let jobs = plan(&cfg).unwrap();
     let results = execute(&cfg, jobs, &processor);
-    assert!(matches!(results[0].outcome, JobOutcome::Skipped));
+    assert!(matches!(
+        results[0].outcome,
+        JobOutcome::Skipped {
+            reason: SkipReason::OutputExists
+        }
+    ));
 
     // Third run with overwrite replaces
     let mut cfg_overwrite = cfg;
@@ -301,7 +306,12 @@ fn executor_only_smaller_skips_larger_or_equal_outputs() {
     cfg.only_smaller = true;
     let jobs = plan(&cfg).unwrap();
     let results = execute(&cfg, jobs, &processor_bigger);
-    assert!(matches!(results[0].outcome, JobOutcome::Skipped));
+    assert!(matches!(
+        results[0].outcome,
+        JobOutcome::Skipped {
+            reason: SkipReason::NotSmaller
+        }
+    ));
     assert!(!out.join("tiny.webp").exists());
 }
 
@@ -399,9 +409,22 @@ fn summarize_handles_negative_savings_and_zero_byte_inputs() {
             archive: None,
             resize: ResizeSpec::Configured,
             relocation: None,
+            notice: None,
             outcome: JobOutcome::Optimized {
                 bytes: 150,
                 metrics: SizeMetrics::new(100, 150),
+            },
+        },
+        JobResult {
+            source: PathBuf::from("a.jpg"),
+            output: PathBuf::from("a-16.webp"),
+            archive: None,
+            resize: ResizeSpec::Width { width: 16 },
+            relocation: None,
+            notice: None,
+            outcome: JobOutcome::Optimized {
+                bytes: 10,
+                metrics: SizeMetrics::new(100, 10),
             },
         },
         JobResult {
@@ -410,7 +433,10 @@ fn summarize_handles_negative_savings_and_zero_byte_inputs() {
             archive: None,
             resize: ResizeSpec::Configured,
             relocation: None,
-            outcome: JobOutcome::Skipped,
+            notice: None,
+            outcome: JobOutcome::Skipped {
+                reason: SkipReason::OutputExists,
+            },
         },
         JobResult {
             source: PathBuf::from("c.jpg"),
@@ -418,6 +444,7 @@ fn summarize_handles_negative_savings_and_zero_byte_inputs() {
             archive: None,
             resize: ResizeSpec::Configured,
             relocation: None,
+            notice: None,
             outcome: JobOutcome::Planned,
         },
         JobResult {
@@ -426,6 +453,7 @@ fn summarize_handles_negative_savings_and_zero_byte_inputs() {
             archive: None,
             resize: ResizeSpec::Configured,
             relocation: None,
+            notice: None,
             outcome: JobOutcome::Failed {
                 error: "boom".to_owned(),
             },
@@ -433,14 +461,14 @@ fn summarize_handles_negative_savings_and_zero_byte_inputs() {
     ];
 
     let summary = summarize(&results);
-    assert_eq!(summary.optimized, 1);
+    assert_eq!(summary.optimized, 2);
     assert_eq!(summary.skipped, 1);
     assert_eq!(summary.planned, 1);
     assert_eq!(summary.failed, 1);
-    assert_eq!(summary.metrics.input_bytes, 100);
-    assert_eq!(summary.metrics.output_bytes, 150);
-    assert_eq!(summary.metrics.saved_bytes, -50);
-    assert!((summary.metrics.reduction_percent - (-50.0)).abs() < 1e-9);
+    assert_eq!(summary.metrics.input_bytes, 100); // a.jpg counts once
+    assert_eq!(summary.metrics.output_bytes, 160);
+    assert_eq!(summary.metrics.saved_bytes, -60);
+    assert!((summary.metrics.reduction_percent - (-60.0)).abs() < 1e-9);
 
     // Zero-byte input yields 0.0% reduction, not NaN
     let zero_metrics = SizeMetrics::new(0, 0);
@@ -456,8 +484,10 @@ fn summarize_handles_negative_savings_and_zero_byte_inputs() {
     assert_eq!(val["results"][0]["outputBytes"], 150);
     assert_eq!(val["results"][0]["savedBytes"], -50);
     assert_eq!(val["results"][0]["resize"]["kind"], "configured");
-    assert_eq!(val["summary"]["optimized"], 1);
-    assert_eq!(val["summary"]["savedBytes"], -50);
+    assert_eq!(val["summary"]["optimized"], 2);
+    assert_eq!(val["summary"]["savedBytes"], -60);
+    assert_eq!(val["results"][2]["status"], "skipped");
+    assert_eq!(val["results"][2]["reason"], "output-exists");
 }
 
 #[test]

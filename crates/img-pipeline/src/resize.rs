@@ -166,6 +166,49 @@ pub fn compute_transform_plan(
     }
 }
 
+/// Explains an output that is smaller than requested because `--upscale` is off.
+pub fn not_enlarged_notice(
+    src_w: u32,
+    src_h: u32,
+    resize: ResizeSpec,
+    config: &OptimizeConfig,
+) -> Option<String> {
+    if config.upscale || resize != ResizeSpec::Configured {
+        return None;
+    }
+    let plan = compute_transform_plan(src_w, src_h, resize, config);
+    let enlarging = OptimizeConfig {
+        upscale: true,
+        ..config.clone()
+    };
+    if plan == compute_transform_plan(src_w, src_h, resize, &enlarging) {
+        return None;
+    }
+
+    let requested = match (config.width, config.height) {
+        (width, 0) => format!("width {width}"),
+        (0, height) => format!("height {height}"),
+        (width, height) => format!("{width}x{height}"),
+    };
+    let result = match plan {
+        TransformPlan::Keep => format!("output is {src_w}x{src_h}"),
+        TransformPlan::ResizeOnly { width, height } => format!("output is {width}x{height}"),
+        TransformPlan::Cover {
+            crop_width,
+            crop_height,
+            ..
+        } => format!("output is {crop_width}x{crop_height}"),
+        TransformPlan::Contain {
+            fitted_width,
+            fitted_height,
+            ..
+        } => format!("image stays {fitted_width}x{fitted_height} inside the padding"),
+    };
+    Some(format!(
+        "{result} because the source is too small for the requested {requested}; use --upscale to enlarge it"
+    ))
+}
+
 pub const fn compass_offset(
     outer_w: u32,
     outer_h: u32,

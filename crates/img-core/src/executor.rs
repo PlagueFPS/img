@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use crate::planner::canonical_path;
 use crate::processor::ImageProcessor;
 use crate::types::{
     Job, JobOutcome, JobResult, OptimizationSummary, OptimizeConfig, RelocationStatus, ResizeSpec,
-    SizeMetrics,
+    SizeMetrics, SkipReason,
 };
 
 struct InternalOutcome {
@@ -41,6 +41,7 @@ pub fn execute(
                 archive: job.archive,
                 resize: job.resize,
                 relocation: None,
+                notice: None,
                 outcome: JobOutcome::Failed {
                     error: "failed to initialize worker pool".to_owned(),
                 },
@@ -118,10 +119,16 @@ fn into_outcome(job: Job, outcome: JobOutcome, is_oversized_variant: bool) -> In
             archive: job.archive,
             resize: job.resize,
             relocation: None,
+            notice: None,
             outcome,
         },
         is_oversized_variant,
     }
+}
+
+fn with_notice(mut item: InternalOutcome, notice: Option<String>) -> InternalOutcome {
+    item.result.notice = notice;
+    item
 }
 
 fn run_single_job(
@@ -129,8 +136,9 @@ fn run_single_job(
     job: Job,
     processor: &(dyn ImageProcessor + Sync),
 ) -> InternalOutcome {
-    if !config.dry_run && !config.overwrite && job.output.exists() {
-        return into_outcome(job, JobOutcome::Skipped, false);
+    if !config.overwrite && job.output.exists() {
+        let reason = SkipReason::OutputExists;
+        return into_outcome(job, JobOutcome::Skipped { reason }, false);
     }
 
     let input_info = match processor.validate_input(&job, config) {
@@ -144,7 +152,10 @@ fn run_single_job(
     };
 
     if config.dry_run {
-        return into_outcome(job, JobOutcome::Planned, false);
+        return with_notice(
+            into_outcome(job, JobOutcome::Planned, false),
+            input_info.notice,
+        );
     }
 
     let Some(parent) = job.output.parent().map(Path::to_path_buf) else {
@@ -192,7 +203,8 @@ fn run_single_job(
 
     let out_len = output_bytes.len() as u64;
     if config.only_smaller && out_len >= input_bytes {
-        return into_outcome(job, JobOutcome::Skipped, false);
+        let reason = SkipReason::NotSmaller;
+        return into_outcome(job, JobOutcome::Skipped { reason }, false);
     }
 
     match canonical_path(&parent) {
@@ -227,14 +239,11 @@ fn run_single_job(
         return into_outcome(job, JobOutcome::Failed { error: err }, false);
     }
 
-    into_outcome(
-        job,
-        JobOutcome::Optimized {
-            bytes: out_len,
-            metrics: SizeMetrics::new(input_bytes, out_len),
-        },
-        false,
-    )
+    let outcome = JobOutcome::Optimized {
+        bytes: out_len,
+        metrics: SizeMetrics::new(input_bytes, out_len),
+    };
+    with_notice(into_outcome(job, outcome, false), input_info.notice)
 }
 
 /// Creates the file that is later renamed into place. Temporary files are private by
@@ -370,6 +379,7 @@ fn relocate_source(source: &Path, archive: &Path) -> RelocationStatus {
     }
 }
 
+/// Totals the results. A source's bytes count once, no matter how many outputs came from it.
 pub fn summarize(results: &[JobResult]) -> OptimizationSummary {
     let mut optimized = 0usize;
     let mut skipped = 0usize;
@@ -377,15 +387,18 @@ pub fn summarize(results: &[JobResult]) -> OptimizationSummary {
     let mut failed = 0usize;
     let mut input_bytes = 0u64;
     let mut output_bytes = 0u64;
+    let mut counted_sources = HashSet::new();
 
     for result in results {
         match &result.outcome {
             JobOutcome::Optimized { metrics, .. } => {
                 optimized += 1;
-                input_bytes = input_bytes.saturating_add(metrics.input_bytes);
+                if counted_sources.insert(&result.source) {
+                    input_bytes = input_bytes.saturating_add(metrics.input_bytes);
+                }
                 output_bytes = output_bytes.saturating_add(metrics.output_bytes);
             }
-            JobOutcome::Skipped => skipped += 1,
+            JobOutcome::Skipped { .. } => skipped += 1,
             JobOutcome::Planned => planned += 1,
             JobOutcome::Failed { .. } => failed += 1,
         }

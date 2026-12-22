@@ -12,7 +12,7 @@ use img_core::{
 
 use crate::color::parse_color;
 use crate::orient::apply_orientation;
-use crate::resize::{apply_transform, compute_transform_plan, flatten_rgba};
+use crate::resize::{apply_transform, compute_transform_plan, flatten_rgba, not_enlarged_notice};
 
 #[derive(Clone, Default)]
 pub struct PipelineProcessor {
@@ -129,6 +129,7 @@ impl ImageProcessor for PipelineProcessor {
             animated: probe.animated,
             frame_delays_ms: probe.frame_delays_ms,
             loop_count: probe.loop_count,
+            notice: not_enlarged_notice(auto_w, auto_h, job.resize, config),
         })
     }
 
