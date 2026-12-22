@@ -3,7 +3,7 @@ use img_codecs::{
     ImageMetadata, InputFormat, MAX_INPUT_PIXELS, check_pixel_limit, normalize_exif_orientation,
     parse_exif_orientation,
 };
-use img_core::OutputFormat;
+use img_core::{OutputFormat, Parallelism};
 
 fn gradient_rgba(width: u32, height: u32, with_alpha: bool) -> Vec<u8> {
     let mut buf = Vec::with_capacity((width * height * 4) as usize);
@@ -530,4 +530,212 @@ fn pixel_limit_rejects_decompression_bombs() {
     let err = check_pixel_limit(20_000, 20_000, MAX_INPUT_PIXELS).expect_err("must reject bomb");
     assert!(matches!(err, CodecError::ImageTooLarge { .. }));
     assert!(check_pixel_limit(16_383, 16_383, MAX_INPUT_PIXELS).is_ok());
+}
+
+/// Something that compresses neither too well nor too badly, and has few enough colors for a palette.
+fn textured_rgba(width: u32, height: u32) -> Vec<u8> {
+    let mut noise = 1_u32;
+    let mut buf = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = noise >> 29;
+            let level = |value: u32| ((value + grain) & 0xFF) as u8;
+            buf.extend_from_slice(&[level(x / 3), level(y / 2), level((x + y) / 5), 255]);
+        }
+    }
+    buf
+}
+
+#[test]
+fn several_threads_make_the_same_file_as_one() {
+    let registry = CodecRegistry::new();
+    let meta = ImageMetadata::default();
+    // Large enough for several pieces of every format, with sides that are not round.
+    let (width, height) = (1021, 713);
+    let rgba = textured_rgba(width, height);
+    let mut translucent = rgba.clone();
+    for (index, px) in translucent.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[3] = (index / 700 % 256) as u8;
+    }
+    let animation = AnimationData {
+        frames: (1..=5_u32)
+            .map(|number| Frame {
+                width: 60,
+                height: 40,
+                rgba: textured_rgba(60, 40 * number)[(60 * 40 * 4 * (number as usize - 1))..]
+                    .to_vec(),
+                delay_ms: number * 10,
+            })
+            .collect(),
+        loop_count: 0,
+    };
+
+    // Choosing the colors is slow without optimizations.
+    let (small_width, small_height) = (450, 300);
+    let small = textured_rgba(small_width, small_height);
+
+    let still = |width, height, rgba, has_alpha| EncodeInput {
+        width,
+        height,
+        rgba,
+        has_alpha,
+        metadata: &meta,
+        animation: None,
+    };
+    let opaque = || still(width, height, &rgba, false);
+    let alpha = || still(width, height, &translucent, true);
+    let animated = EncodeInput {
+        animation: Some(&animation),
+        ..still(60, 40, &[], false)
+    };
+    let lossless = (6, true, false);
+    let cases = [
+        (OutputFormat::Png, opaque(), (9, false, false)),
+        (OutputFormat::Png, alpha(), (6, false, false)),
+        (
+            OutputFormat::Png,
+            still(small_width, small_height, &small, false),
+            (9, false, true),
+        ),
+        (OutputFormat::Tiff, opaque(), (9, false, false)),
+        (OutputFormat::Tiff, alpha(), lossless),
+        (OutputFormat::Webp, opaque(), (6, false, false)),
+        (OutputFormat::Webp, alpha(), (6, false, false)),
+        (OutputFormat::Gif, animated, (6, false, false)),
+    ];
+    for (format, input, (compression, lossless, palette)) in cases {
+        let encode = |parallelism| {
+            let options = EncodeOptions {
+                compression,
+                lossless,
+                palette,
+                parallelism,
+                ..EncodeOptions::default()
+            };
+            registry.encode(format, &input, &options).expect("encode")
+        };
+        let one = encode(Parallelism::AcrossImages);
+        assert!(
+            one == encode(Parallelism::WithinImage),
+            "{format} -c {compression} lossless={lossless} palette={palette} alpha={}",
+            input.has_alpha
+        );
+        if format == OutputFormat::Png && !palette {
+            let decoded = registry
+                .decode(&one, None, &DecodeOptions::default())
+                .expect("png decode");
+            assert!(decoded.rgba == input.rgba, "png -c {compression}");
+        }
+    }
+}
+
+#[test]
+fn png_keeps_every_pixel_of_odd_shapes_at_every_level() {
+    let registry = CodecRegistry::new();
+    let meta = ImageMetadata::default();
+    // Rows that are longer than a piece, and pieces that end in the middle of nowhere.
+    for (width, height) in [(1, 1), (1, 300), (300, 1), (60_000, 3), (33, 4000)] {
+        let rgba = textured_rgba(width, height);
+        for compression in 0..=9 {
+            let input = EncodeInput {
+                width,
+                height,
+                rgba: &rgba,
+                has_alpha: false,
+                metadata: &meta,
+                animation: None,
+            };
+            let options = EncodeOptions {
+                compression,
+                parallelism: Parallelism::WithinImage,
+                ..EncodeOptions::default()
+            };
+            let encoded = registry
+                .encode(OutputFormat::Png, &input, &options)
+                .expect("png encode");
+            let decoded = registry
+                .decode(&encoded, None, &DecodeOptions::default())
+                .expect("png decode");
+            assert!(decoded.rgba == rgba, "{width}x{height} -c {compression}");
+        }
+    }
+}
+
+#[test]
+fn damaged_gif_frames_pass_only_the_check_of_the_structure() {
+    let registry = CodecRegistry::new();
+    let (width, height) = (64, 64);
+    let rgba = textured_rgba(width, height);
+    let input = EncodeInput {
+        width,
+        height,
+        rgba: &rgba,
+        has_alpha: false,
+        metadata: &ImageMetadata::default(),
+        animation: None,
+    };
+    let whole = registry
+        .encode(OutputFormat::Gif, &input, &EncodeOptions::default())
+        .expect("gif encode");
+    let options = DecodeOptions::default();
+    assert!(registry.probe(&whole, None, &options).is_ok());
+
+    // Ends the data of the frame after its first block.
+    let first_block = whole
+        .windows(2)
+        .rposition(|two| two == [0xFF, two[1]] && two[1] != 0xFF)
+        .expect("a full block");
+    let mut damaged = whole[..first_block].to_vec();
+    damaged.extend_from_slice(&[0x00, 0x3B]);
+    let structure = registry
+        .probe_structure(&damaged, None, &options)
+        .expect("the structure is fine");
+    assert_eq!((structure.width, structure.height), (width, height));
+    assert!(registry.probe(&damaged, None, &options).is_err());
+    assert!(registry.decode(&damaged, None, &options).is_err());
+}
+
+#[test]
+fn the_head_of_a_jpeg_tells_as_much_as_all_of_it() {
+    let registry = CodecRegistry::new();
+    let options = DecodeOptions::default();
+    let rgba = textured_rgba(400, 300);
+    for profile_len in [0, 3000, 200_000] {
+        let meta = ImageMetadata {
+            exif: Some(sample_exif_with_orientation(6)),
+            icc: (profile_len > 0).then(|| vec![7; profile_len]),
+            ..ImageMetadata::default()
+        };
+        let input = EncodeInput {
+            width: 400,
+            height: 300,
+            rgba: &rgba,
+            has_alpha: false,
+            metadata: &meta,
+            animation: None,
+        };
+        let encode_options = EncodeOptions {
+            preserve_metadata: true,
+            ..EncodeOptions::default()
+        };
+        let bytes = registry
+            .encode(OutputFormat::Jpeg, &input, &encode_options)
+            .expect("jpeg encode");
+        let whole = format!(
+            "{:?}",
+            registry.probe(&bytes, None, &options).expect("probe")
+        );
+        let mut was_enough = false;
+        for len in (0..bytes.len()).step_by(499) {
+            match registry.probe_head(&bytes[..len], None, &options) {
+                Some(info) => {
+                    was_enough = true;
+                    assert_eq!(format!("{info:?}"), whole, "{len} of {}", bytes.len());
+                }
+                None => assert!(!was_enough, "{len} bytes are not enough, but fewer are"),
+            }
+        }
+        assert!(was_enough);
+    }
 }

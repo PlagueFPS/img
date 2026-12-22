@@ -18,7 +18,7 @@ import {
 } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { Dimensions, type Job, Output } from "./image-protocol.ts";
+import { Dimensions, type Format, type Input, type Job, Output } from "./image-protocol.ts";
 
 const CaseName = Schema.Literals([
   "small",
@@ -27,6 +27,14 @@ const CaseName = Schema.Literals([
   "batch",
   "sizes",
   "small-sizes",
+  "rotated",
+  "png",
+  "png-resize",
+  "tiff",
+  "gif",
+  "inspect",
+  "dry-run",
+  "move",
   "help",
   "version",
 ]);
@@ -63,7 +71,12 @@ const Json = Schema.fromJsonString(Schema.Unknown);
 
 const Report = Schema.fromJsonString(
   Schema.Struct({
-    summary: Schema.Struct({ optimized: Schema.Int, failed: Schema.Int, skipped: Schema.Int }),
+    summary: Schema.Struct({
+      optimized: Schema.Int,
+      failed: Schema.Int,
+      skipped: Schema.Int,
+      planned: Schema.optionalKey(Schema.Int),
+    }),
   }),
 );
 
@@ -76,12 +89,16 @@ const check = (condition: boolean, message: string) =>
   condition ? Effect.void : Effect.fail(BenchmarkError.make({ message }));
 
 type Workload =
-  | { readonly kind: "info"; readonly name: "help" | "version" }
+  | { readonly kind: "info"; readonly name: CaseName; readonly args: readonly string[] }
+  | { readonly kind: "inspect"; readonly name: CaseName; readonly source: string }
   | {
       readonly kind: "image";
-      readonly name: Exclude<CaseName, "help" | "version">;
+      readonly name: CaseName;
       readonly source: string;
       readonly widths: readonly number[];
+      readonly format: Format;
+      /** `plan` writes nothing. `move` takes the sources away, so each run gets its own copy. */
+      readonly mode: "write" | "plan" | "move";
     };
 
 type Row = {
@@ -159,53 +176,77 @@ const imageWorker = Effect.fn("imageWorker")(function* (repo: string, args: read
   });
 });
 
+/** What a case needs from the image worker. */
+const inputFor = (name: CaseName): Input | undefined => {
+  switch (name) {
+    case "batch":
+      return "batch";
+    case "inspect":
+    case "dry-run":
+      return "many";
+    case "move":
+      return "thumbnails";
+    case "png":
+    case "tiff":
+      return "photo.png";
+    case "rotated":
+      return "rotated.jpg";
+    case "gif":
+      return "animation.gif";
+    default:
+      return undefined;
+  }
+};
+
 const workload = (name: CaseName, repo: string, root: string, path: Path.Path): Workload => {
+  const photo = path.join(repo, "tests/fixtures/test.jpg");
+  const ui = path.join(repo, "tests/fixtures/test2.png");
+  const prepared = path.join(root, "corpus", inputFor(name) ?? "");
+
+  const image = (
+    source: string,
+    widths: readonly number[],
+    format: Format = "webp",
+    mode: "write" | "plan" | "move" = "write",
+  ): Workload => ({ kind: "image", name, source, widths, format, mode });
+
   switch (name) {
     case "help":
     case "version":
-      return { kind: "info", name };
+      return { kind: "info", name, args: [`--${name}`] };
+    case "inspect":
+      return { kind: "inspect", name, source: prepared };
     case "small":
-      return {
-        kind: "image",
-        name,
-        source: path.join(repo, "tests/fixtures/test2.png"),
-        widths: [0],
-      };
+      return image(ui, [0]);
     case "photo":
-      return {
-        kind: "image",
-        name,
-        source: path.join(repo, "tests/fixtures/test.jpg"),
-        widths: [0],
-      };
+      return image(photo, [0]);
     case "resize":
-      return {
-        kind: "image",
-        name,
-        source: path.join(repo, "tests/fixtures/test.jpg"),
-        widths: [1280],
-      };
+      return image(photo, [1280]);
     case "batch":
-      return { kind: "image", name, source: path.join(root, "corpus"), widths: [1280] };
+      return image(prepared, [1280]);
     case "sizes":
-      return {
-        kind: "image",
-        name,
-        source: path.join(repo, "tests/fixtures/test.jpg"),
-        widths: [0, 384, 868, 1200],
-      };
+      return image(photo, [0, 384, 868, 1200]);
     case "small-sizes":
-      return {
-        kind: "image",
-        name,
-        source: path.join(repo, "tests/fixtures/test2.png"),
-        widths: [0, 128, 256, 384],
-      };
+      return image(ui, [0, 128, 256, 384]);
+    case "rotated":
+      return image(prepared, [0]);
+    case "png":
+      return image(prepared, [0], "png");
+    case "png-resize":
+      return image(photo, [1280], "png");
+    case "tiff":
+      return image(prepared, [0], "tiff");
+    case "gif":
+      return image(prepared, [0], "gif");
+    case "dry-run":
+      return image(prepared, [0], "webp", "plan");
+    case "move":
+      return image(prepared, [0], "webp", "move");
   }
 };
 
 const jobsFor = Effect.fn("jobsFor")(function* (work: Workload, destination: string) {
-  if (work.kind === "info") return [];
+  if (work.kind !== "image") return [];
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
 
@@ -225,8 +266,9 @@ const jobsFor = Effect.fn("jobsFor")(function* (work: Workload, destination: str
         source,
         output: path.join(
           destination,
-          `${path.basename(source, path.extname(source))}${suffix}.webp`,
+          `${path.basename(source, path.extname(source))}${suffix}.${work.format}`,
         ),
+        format: work.format,
         width,
       };
     }),
@@ -247,29 +289,45 @@ type TimedWork = {
   readonly destination: string;
   readonly jobs: readonly Job[];
   readonly dimensions: HashMap.HashMap<string, { readonly width: number; readonly height: number }>;
+  /** The images to inspect, or the copy of the sources that may be moved. */
+  readonly sources: readonly string[];
 };
 
 const runTimed = Effect.fn("runTimed")(function* (timed: TimedWork) {
-  const { variant, work, invocation, destination, jobs, dimensions } = timed;
+  const { variant, work, invocation, destination, jobs, dimensions, sources } = timed;
 
   if (work.kind === "info") {
     const stdout = yield* invoke({
       ...invocation,
-      command: [...invocation.command, `--${work.name}`],
+      command: [...invocation.command, ...work.args],
     });
 
-    return yield* check(Str.trim(stdout).length > 0, "Empty help/version output");
+    yield* check(Str.trim(stdout).length > 0, "Empty help/version output");
+
+    return "";
+  }
+
+  yield* check(
+    variant.kind === "img" ||
+      variant.kind === "control" ||
+      (work.kind === "image" && work.format === "webp" && work.mode === "write"),
+    `${variant.kind} cannot run ${work.name}`,
+  );
+
+  if (work.kind === "inspect") {
+    const args = ["inspect", "--json", ...variant.flags, ...sources];
+
+    return yield* invoke({ ...invocation, command: [...invocation.command, ...args] });
   }
 
   if (variant.kind === "img" || variant.kind === "control") {
     const args = [
       "optimize",
-      "-s",
-      work.source,
+      ...Arr.flatMap(sources, (source) => ["-s", source]),
       "-o",
       destination,
       "-f",
-      "webp",
+      work.format,
       "-q",
       "80",
       "-e",
@@ -284,15 +342,20 @@ const runTimed = Effect.fn("runTimed")(function* (timed: TimedWork) {
     else if (Arr.head(work.widths).pipe(Option.getOrElse(() => 0)) > 0)
       args.push("--width", String(Arr.head(work.widths).pipe(Option.getOrElse(() => 0))));
 
-    const stdout = yield* invoke({ ...invocation, command: [...invocation.command, ...args] });
-    const report = yield* Schema.decodeEffect(Report)(stdout);
+    if (work.mode === "plan") args.push("--dry-run");
 
-    return yield* check(
-      report.summary.optimized === jobs.length &&
-        report.summary.failed === 0 &&
-        report.summary.skipped === 0,
+    if (work.mode === "move") args.push("--move", `${destination}-archive`);
+
+    const stdout = yield* invoke({ ...invocation, command: [...invocation.command, ...args] });
+    const { summary } = yield* Schema.decodeEffect(Report)(stdout);
+    const done = work.mode === "plan" ? summary.planned : summary.optimized;
+
+    yield* check(
+      done === jobs.length && summary.failed === 0 && summary.skipped === 0,
       "Unexpected report counts",
     );
+
+    return stdout;
   }
 
   yield* Effect.forEach(
@@ -335,6 +398,40 @@ const runTimed = Effect.fn("runTimed")(function* (timed: TimedWork) {
       }),
     { concurrency: variant.workers },
   );
+
+  return "";
+});
+
+/** The originals have to be in the archive, and nowhere else. */
+const checkMoved = Effect.fn("checkMoved")(function* (
+  original: string,
+  moved: string,
+  archive: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+
+  const list = (directory: string) =>
+    fs.readDirectory(directory).pipe(Effect.map((names) => Arr.sort(names, Order.String)));
+
+  const names = yield* list(original);
+  const archived = yield* list(archive);
+  const same = Arr.makeEquivalence<string>((a, b) => a === b);
+  yield* check(same(names, archived), `Incomplete archive: ${archive}`);
+  const left = yield* list(moved);
+  yield* check(left.length === 0, `Sources are left in ${moved}`);
+
+  for (const name of names) {
+    const [before, after] = yield* Effect.all([
+      fs.readFile(path.join(original, name)),
+      fs.readFile(path.join(archive, name)),
+    ]);
+
+    yield* check(
+      before.length === after.length && before.every((byte, index) => byte === after[index]),
+      `Archive differs from its original: ${name}`,
+    );
+  }
 });
 
 const median = (values: readonly number[]) => {
@@ -368,7 +465,19 @@ const run = Effect.fn("benchmark")(function* (args: {
   yield* fs.makeDirectory(path.dirname(root), { recursive: true });
   yield* fs.makeDirectory(root);
   yield* Effect.gen(function* () {
-    const dimensionText = yield* imageWorker(repo, ["prepare", path.join(root, "corpus")]);
+    const inputs = Arr.dedupe(
+      Arr.flatMap(config.cases, (name) => {
+        const input = inputFor(name);
+
+        return input === undefined ? [] : [input];
+      }),
+    );
+
+    const dimensionText = yield* imageWorker(repo, [
+      "prepare",
+      path.join(root, "corpus"),
+      yield* Schema.encodeEffect(Json)(inputs),
+    ]);
 
     const sourceDimensions = yield* Schema.decodeEffect(Schema.fromJsonString(Dimensions))(
       dimensionText,
@@ -415,31 +524,72 @@ const run = Effect.fn("benchmark")(function* (args: {
       }
 
       const jobs = yield* jobsFor(work, destination);
+      let sources = work.kind === "info" ? [] : [work.source];
+      const movable = `${destination}-sources`;
+
+      if (work.kind === "inspect") {
+        const names = yield* fs.readDirectory(work.source);
+        sources = Arr.map(Arr.sort(names, Order.String), (name) => path.join(work.source, name));
+      }
+
+      const isMove = work.kind === "image" && work.mode === "move";
+
+      if (isMove) {
+        yield* fs.copy(work.source, movable);
+        sources = [movable];
+      }
+
       const invocation: Invocation = { command: variant.command, cwd: repo, env };
       const start = yield* Clock.monotonicTimeNanos;
-      yield* runTimed({ variant, work, invocation, destination, jobs, dimensions });
+
+      const report = yield* runTimed({
+        variant,
+        work,
+        invocation,
+        destination,
+        jobs,
+        dimensions,
+        sources,
+      });
+
       const end = yield* Clock.monotonicTimeNanos;
+
+      if (isMove) yield* checkMoved(work.source, movable, `${destination}-archive`);
+
+      const isPlan = work.kind === "image" && work.mode === "plan";
+
+      if (isPlan) {
+        const written = yield* fs.readDirectory(destination);
+        yield* check(written.length === 0, "The dry run wrote something");
+      }
+
       const manifest = path.join(destination, "manifest.json");
       yield* save(manifest, jobs);
 
       const outputs =
-        jobs.length === 0
+        jobs.length === 0 || isPlan
           ? []
           : yield* imageWorker(repo, ["validate", manifest]).pipe(
               Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(Schema.Array(Output)))),
             );
 
-      const hashes = Arr.map(outputs, (output) => output.sha256);
+      // PNG files may be compressed in another way, but not show anything else.
+      const isPng = work.kind === "image" && work.format === "png";
+
+      const results =
+        outputs.length > 0
+          ? Arr.map(outputs, (output) => (isPng ? output.pixelsSha256 : output.sha256))
+          : [Str.replaceAll(destination, "")(report)];
 
       if (variant.kind === "img") {
         const previous = HashMap.get(references, work.name);
 
         if (Option.isSome(previous))
           yield* check(
-            Arr.makeEquivalence<string>((a, b) => a === b)(previous.value, hashes),
+            Arr.makeEquivalence<string>((a, b) => a === b)(previous.value, results),
             `Output changed for ${variant.name}/${work.name}`,
           );
-        else references = HashMap.set(references, work.name, hashes);
+        else references = HashMap.set(references, work.name, results);
       }
 
       const row: Row = {

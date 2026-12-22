@@ -1,6 +1,6 @@
 ---
 name: verify-executor-safety
-description: Formally verify file-safety and original-preservation invariants of the Image Optimizer executor (`crates/img-core/src/executor.rs`) with TLA+. Use when changing `execute`, `run_single_job`, `write_atomic`, `relocate_source`, `--move` archival rules, `--dry-run`, `--overwrite`, `--only-smaller`, or `--sizes` job orchestration.
+description: Formally verify file-safety and original-preservation invariants of the Image Optimizer executor (`crates/img-core/src/executor.rs`) with TLA+. Use when changing `execute`, `run_source_jobs`, `prepare_job`, `write_job`, `write_atomic`, `relocate_source`, `publish_archive`, `--move` archival rules, `--dry-run`, `--overwrite`, `--only-smaller`, or `--sizes` job orchestration.
 ---
 
 # Verify Executor File Safety
@@ -11,10 +11,13 @@ This skill model-checks the parallel job execution, atomic output staging, and `
 
 - **Sync commit:** `9705538c21995892a7281d068e201367ab1ea7b2`
 - **Covered file:** `crates/img-core/src/executor.rs`
-  - `execute` (lines 22–112): Rayon worker pool phase, barrier, and `--move` eligibility (`primary_optimized`, `all_ok_or_oversized`)
-  - `run_single_job` (lines 134–247): early existing-output skip, `validate_input`, `dry_run` short-circuit, `encode`, `--only-smaller` skip, and `write_atomic`
-  - `write_atomic` (lines 274–294): staging via `staging_file` (lines 252–272) and `persist` vs `persist_noclobber`
-  - `relocate_source` (lines 296–380): archive staging, `persist_noclobber(archive)`, and post-archive `fs::remove_file(source)`
+  - `execute` (lines 25–138): Rayon worker pool phase with one task per source, barrier, and `--move` eligibility (`primary_optimized`, `all_ok_or_oversized`)
+  - `run_source_jobs` (lines 190–231): prepares all jobs of a source, then `encode_all` decodes it once and hands each result to `write_job`
+  - `prepare_job` (lines 234–295): early existing-output skip, `validate_input`, and `dry_run` short-circuit
+  - `write_job` (lines 298–364): encode failures, `--only-smaller` skip, and `write_atomic`
+  - `write_atomic` (lines 391–411): staging via `staging_file` (lines 369–389) and `persist` vs `persist_noclobber`
+  - `relocate_source` (lines 413–456): `publish_archive` and post-archive `fs::remove_file(source)`
+  - `publish_archive` (lines 459–467): `fs::hard_link(source, archive)`, or else `copy_to_archive` (lines 470–517) with archive staging and `persist_noclobber(archive)`
 
 Check whether a change touches covered code before deciding if a re-check or model update is needed:
 
@@ -26,7 +29,7 @@ Move the sync commit above forward **only** after confirming the TLA+ spec accur
 
 ## Verified Properties
 
-Every property is checked across all combinations of `dry_run`, `move_dir`, `overwrite`, and `only_smaller`, pre-existing or concurrently appearing output/archive files, arbitrary interleaving of a primary (`ResizeSpec::Configured`) and variant (`ResizeSpec::Width`) worker, all validation/encode/write/relocation failure modes, and a process crash at any step:
+Every property is checked across all combinations of `dry_run`, `move_dir`, `overwrite`, and `only_smaller`, pre-existing or concurrently appearing output/archive files, arbitrary interleaving of a primary (`ResizeSpec::Configured`) and variant (`ResizeSpec::Width`) job, archival by hard link or by copy, all validation/encode/write/relocation failure modes, and a process crash at any step:
 
 1. **`OriginalNeverLost`** — The original image bytes always exist at `job.source` or in `archive` (or both).
    - *Harm prevented:* Permanent loss of a user's source image during `--move` or a mid-run crash.
@@ -39,7 +42,7 @@ Every property is checked across all combinations of `dry_run`, `move_dir`, `ove
 5. **`RelocationRequiresSafeCompletion`** — The source image is never archived or deleted unless `dry_run` is false, `move_dir` is set, the primary job (`ResizeSpec::Configured`) succeeded (`Optimized`), and every sibling job either succeeded (`Optimized`) or failed solely as `OversizedVariant`.
    - *Harm prevented:* Archiving/removing an original when optimization failed or was skipped (e.g., by `--only-smaller` or `!overwrite`).
 6. **`NoRelocationBeforeBarrier`** — `relocate_source` never begins while any job for that source is still running.
-   - *Harm prevented:* Deleting `source` while a concurrent `--sizes` worker is still reading it.
+   - *Harm prevented:* Deleting `source` while another `--sizes` job still needs it.
 
 ## How to Run the Check
 
@@ -72,4 +75,5 @@ When `/statechart` finishes, read its report:
   - Planning-phase path overlap, case-insensitive collision, and symlink validation in `crates/img-core/src/planner.rs`.
   - Filesystem symlink-swap TOCTOU between `canonical_path(&parent)` and `fs::create_dir_all` / `NamedTempFile::new_in`.
   - Power-loss durability guarantees (e.g., parent directory `fsync` after `rename`).
+  - Other programs that keep writing to a source after it was hard-linked into the archive. Such writes end up in the archive, as with `mv`.
   - Codec correctness, memory safety, or FFI bounds in `img-codecs`, `img-webp`, or `img-highway`.

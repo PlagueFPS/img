@@ -9,6 +9,7 @@ repository.workspace = true
 fast_image_resize.workspace = true
 img-codecs = { path = "../img-codecs" }
 img-core = { path = "../img-core" }
+rayon.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -11,9 +11,10 @@ thread_local! {
 
 /// What `run` returns, unless something that was `known()` to be there was not.
 pub(crate) fn checked<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
-    WAS_WRONG.set(false);
+    // A thread that waits for others may run something else that is checked.
+    let was_wrong_outside = WAS_WRONG.replace(false);
     let result = run();
-    if WAS_WRONG.get() {
+    if WAS_WRONG.replace(was_wrong_outside) {
         return Err(Error::Internal);
     }
     result
@@ -128,5 +129,14 @@ mod tests {
             assert_eq!((result, two), (Err(Error::Internal), [1, 2]));
             assert_eq!(checked(|| Ok(two.value(1))), Ok(2));
         }
+    }
+
+    #[test]
+    fn a_check_does_not_hide_what_went_wrong_around_it() {
+        let result = checked(|| {
+            [1, 2].value(2);
+            checked(|| Ok(()))
+        });
+        assert_eq!(result, Err(Error::Internal));
     }
 }

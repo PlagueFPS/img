@@ -17,6 +17,22 @@ use crate::webp::HighwayWebpCodec;
 
 pub trait FormatCodec: Send + Sync {
     fn probe(&self, bytes: &[u8], options: &DecodeOptions) -> Result<ProbeInfo, CodecError>;
+
+    /// The same as `probe`, but may leave damaged pixel data for `decode` to find.
+    fn probe_structure(
+        &self,
+        bytes: &[u8],
+        options: &DecodeOptions,
+    ) -> Result<ProbeInfo, CodecError> {
+        self.probe(bytes, options)
+    }
+
+    /// What `probe` returns for a file that starts with `head`, if that is enough to tell.
+    fn probe_head(&self, head: &[u8], options: &DecodeOptions) -> Option<ProbeInfo> {
+        let _ = (head, options);
+        None
+    }
+
     fn decode(&self, bytes: &[u8], options: &DecodeOptions) -> Result<DecodedImage, CodecError>;
     fn encode(
         &self,
@@ -106,6 +122,26 @@ impl CodecRegistry {
     ) -> Result<ProbeInfo, CodecError> {
         let format = InputFormat::detect(bytes, path).ok_or(CodecError::UnknownFormat)?;
         self.codec_for_input(format).probe(bytes, options)
+    }
+
+    pub fn probe_structure(
+        &self,
+        bytes: &[u8],
+        path: Option<&Path>,
+        options: &DecodeOptions,
+    ) -> Result<ProbeInfo, CodecError> {
+        let format = InputFormat::detect(bytes, path).ok_or(CodecError::UnknownFormat)?;
+        self.codec_for_input(format).probe_structure(bytes, options)
+    }
+
+    pub fn probe_head(
+        &self,
+        head: &[u8],
+        path: Option<&Path>,
+        options: &DecodeOptions,
+    ) -> Option<ProbeInfo> {
+        let format = InputFormat::detect(head, path)?;
+        self.codec_for_input(format).probe_head(head, options)
     }
 
     pub fn decode(

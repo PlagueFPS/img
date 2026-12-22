@@ -143,67 +143,120 @@ fn clear_gif_rect(canvas: &mut [u8], canvas_w: usize, canvas_h: usize, frame: &G
     }
 }
 
-impl FormatCodec for GifCodec {
-    fn probe(&self, bytes: &[u8], options: &DecodeOptions) -> Result<ProbeInfo, CodecError> {
-        let mut decode_opts = GifDecodeOptions::new();
-        decode_opts.set_color_output(ColorOutput::Indexed);
-        let mut decoder =
-            decode_opts
-                .read_info(Cursor::new(bytes))
-                .map_err(|err| CodecError::Decode {
-                    format: "gif",
-                    message: err.to_string(),
-                })?;
-
-        let width = u32::from(decoder.width());
-        let height = u32::from(decoder.height());
-        check_pixel_limit(width, height, options.max_pixels)?;
-        let loop_count = repeat_to_loop_count(decoder.repeat());
-
-        let mut frame_delays_ms = Vec::new();
-        let mut has_alpha = false;
-        while let Some(frame) = decoder
-            .read_next_frame()
+/// Without the pixels, an error in the compressed data of a frame goes unnoticed.
+fn probe_gif(
+    bytes: &[u8],
+    options: &DecodeOptions,
+    skip_pixels: bool,
+) -> Result<ProbeInfo, CodecError> {
+    let mut decode_opts = GifDecodeOptions::new();
+    decode_opts.set_color_output(ColorOutput::Indexed);
+    decode_opts.skip_frame_decoding(skip_pixels);
+    let mut decoder =
+        decode_opts
+            .read_info(Cursor::new(bytes))
             .map_err(|err| CodecError::Decode {
                 format: "gif",
                 message: err.to_string(),
-            })?
-        {
-            if frame.transparent.is_some() {
-                has_alpha = true;
-            }
-            frame_delays_ms.push(u32::from(frame.delay) * 10);
+            })?;
+
+    let width = u32::from(decoder.width());
+    let height = u32::from(decoder.height());
+    check_pixel_limit(width, height, options.max_pixels)?;
+    let loop_count = repeat_to_loop_count(decoder.repeat());
+
+    let mut frame_delays_ms = Vec::new();
+    let mut has_alpha = false;
+    while let Some(frame) = decoder
+        .read_next_frame()
+        .map_err(|err| CodecError::Decode {
+            format: "gif",
+            message: err.to_string(),
+        })?
+    {
+        if frame.transparent.is_some() {
+            has_alpha = true;
         }
+        frame_delays_ms.push(u32::from(frame.delay) * 10);
+    }
 
-        if frame_delays_ms.is_empty() {
-            return Err(CodecError::Decode {
-                format: "gif",
-                message: "GIF contains no image frames.".to_owned(),
-            });
-        }
+    if frame_delays_ms.is_empty() {
+        return Err(CodecError::Decode {
+            format: "gif",
+            message: "GIF contains no image frames.".to_owned(),
+        });
+    }
 
-        let frame_count = u32::try_from(frame_delays_ms.len()).unwrap_or(u32::MAX);
-        let animated = frame_count > 1;
-        let (has_xmp, orientation) = extract_gif_xmp_orientation(bytes);
+    let frame_count = u32::try_from(frame_delays_ms.len()).unwrap_or(u32::MAX);
+    let animated = frame_count > 1;
+    let (has_xmp, orientation) = extract_gif_xmp_orientation(bytes);
 
-        Ok(ProbeInfo {
-            format: InputFormat::Gif,
-            width,
-            height,
-            has_alpha,
-            orientation,
-            animated,
-            frame_count,
-            frame_delays_ms: if animated {
-                frame_delays_ms
-            } else {
-                Vec::new()
-            },
-            loop_count,
-            has_exif: false,
-            has_icc: false,
-            has_xmp,
-        })
+    Ok(ProbeInfo {
+        format: InputFormat::Gif,
+        width,
+        height,
+        has_alpha,
+        orientation,
+        animated,
+        frame_count,
+        frame_delays_ms: if animated {
+            frame_delays_ms
+        } else {
+            Vec::new()
+        },
+        loop_count,
+        has_exif: false,
+        has_icc: false,
+        has_xmp,
+    })
+}
+
+/// A frame that only needs to be put into the file.
+fn encode_frame(
+    frame: &Frame,
+    has_alpha: bool,
+    speed: i32,
+) -> Result<GifFrame<'static>, CodecError> {
+    if frame.delay_ms < 10 || frame.delay_ms > 65_530 || !frame.delay_ms.is_multiple_of(10) {
+        return Err(CodecError::Encode {
+            format: "gif",
+            message: format!(
+                "GIF frame delay {}ms must be between 10 and 65530 milliseconds in steps of 10.",
+                frame.delay_ms
+            ),
+        });
+    }
+    let width = u16::try_from(frame.width).map_err(|_| CodecError::Encode {
+        format: "gif",
+        message: format!("GIF frame width {} exceeds maximum 65535.", frame.width),
+    })?;
+    let height = u16::try_from(frame.height).map_err(|_| CodecError::Encode {
+        format: "gif",
+        message: format!("GIF frame height {} exceeds maximum 65535.", frame.height),
+    })?;
+    let mut pixels = frame.rgba.clone();
+    let mut encoded = GifFrame::from_rgba_speed(width, height, &mut pixels, speed);
+    encoded.delay = u16::try_from(frame.delay_ms / 10).unwrap_or(u16::MAX);
+    encoded.dispose = if has_alpha {
+        DisposalMethod::Background
+    } else {
+        DisposalMethod::Keep
+    };
+    encoded.make_lzw_pre_encoded();
+    Ok(encoded)
+}
+
+impl FormatCodec for GifCodec {
+    fn probe(&self, bytes: &[u8], options: &DecodeOptions) -> Result<ProbeInfo, CodecError> {
+        probe_gif(bytes, options, false)
+    }
+
+    fn probe_structure(
+        &self,
+        bytes: &[u8],
+        options: &DecodeOptions,
+    ) -> Result<ProbeInfo, CodecError> {
+        probe_gif(bytes, options, true)
     }
 
     fn decode(&self, bytes: &[u8], options: &DecodeOptions) -> Result<DecodedImage, CodecError> {
@@ -335,40 +388,12 @@ impl FormatCodec for GifCodec {
                         message: err.to_string(),
                     })?;
 
-                for frame in &anim.frames {
-                    if frame.delay_ms < 10
-                        || frame.delay_ms > 65_530
-                        || !frame.delay_ms.is_multiple_of(10)
-                    {
-                        return Err(CodecError::Encode {
-                            format: "gif",
-                            message: format!(
-                                "GIF frame delay {}ms must be between 10 and 65530 milliseconds in steps of 10.",
-                                frame.delay_ms
-                            ),
-                        });
-                    }
-                    let fw = u16::try_from(frame.width).map_err(|_| CodecError::Encode {
-                        format: "gif",
-                        message: format!("GIF frame width {} exceeds maximum 65535.", frame.width),
-                    })?;
-                    let fh = u16::try_from(frame.height).map_err(|_| CodecError::Encode {
-                        format: "gif",
-                        message: format!(
-                            "GIF frame height {} exceeds maximum 65535.",
-                            frame.height
-                        ),
-                    })?;
-                    let mut pixels = frame.rgba.clone();
-                    let mut gif_frame = GifFrame::from_rgba_speed(fw, fh, &mut pixels, speed);
-                    gif_frame.delay = u16::try_from(frame.delay_ms / 10).unwrap_or(u16::MAX);
-                    gif_frame.dispose = if image.has_alpha {
-                        DisposalMethod::Background
-                    } else {
-                        DisposalMethod::Keep
-                    };
+                let frames = options.parallelism.map(anim.frames.len(), |index| {
+                    encode_frame(&anim.frames[index], image.has_alpha, speed)
+                });
+                for frame in frames {
                     encoder
-                        .write_frame(&gif_frame)
+                        .write_lzw_pre_encoded_frame(&frame?)
                         .map_err(|err| CodecError::Encode {
                             format: "gif",
                             message: err.to_string(),

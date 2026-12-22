@@ -6,6 +6,7 @@ pub mod gif;
 pub mod jpeg;
 pub mod metadata;
 pub mod png;
+mod png_stream;
 pub mod registry;
 pub mod svg;
 pub mod tiff;

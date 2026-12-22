@@ -1,12 +1,13 @@
 ---------------------------- MODULE ExecutorSafety ----------------------------
 (*
  * Formal model of file-safety and original-preservation invariants in
- * crates/img-core/src/executor.rs (`execute`, `run_single_job`, `write_atomic`,
- * and `relocate_source`).
+ * crates/img-core/src/executor.rs (`execute`, `run_source_jobs`, `prepare_job`,
+ * `write_job`, `write_atomic`, `relocate_source`, and `publish_archive`).
  *
  * Scope:
- * - One source image with two concurrent jobs: "primary" (ResizeSpec::Configured)
- *   and "variant" (ResizeSpec::Width).
+ * - One source image with two jobs: "primary" (ResizeSpec::Configured) and "variant"
+ *   (ResizeSpec::Width). They are prepared one after the other, in either order, and then
+ *   encoded and written concurrently from one shared decode.
  * - All combinations of OptimizeConfig flags: dry_run, move_enabled, overwrite,
  *   and only_smaller.
  * - Pre-existing or concurrently appearing output and archive files (TOCTOU).
@@ -82,7 +83,7 @@ Init ==
     /\ reloc_pc = "idle"
     /\ reloc_status = "none"
 
-\* Eligibility predicate in execute() (crates/img-core/src/executor.rs:58-92)
+\* Eligibility predicate in execute() (crates/img-core/src/executor.rs:84-118)
 Eligible ==
     /\ ~dry_run
     /\ move_enabled
@@ -93,8 +94,8 @@ Eligible ==
 \* Concurrent external filesystem arrivals (TOCTOU after initial checks)
 \* ---------------------------------------------------------------------------
 
-\* An external process creates an output file after run_single_job passed its
-\* initial exists() check (line 139), before write_atomic() runs (line 238).
+\* An external process creates an output file after prepare_job passed its
+\* initial exists() check (line 239), before write_atomic() runs (line 355).
 ExternalOutputAppears(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] \in {"validated", "encoded"}
@@ -111,10 +112,14 @@ ExternalArchiveAppears ==
     /\ UNCHANGED <<config_vars, source_present, output_state, output_clobbered, output_mutated, archive_clobbered, exec_vars>>
 
 \* ---------------------------------------------------------------------------
-\* Phase 1: run_single_job() workers (crates/img-core/src/executor.rs:134-247)
+\* Phase 1: run_source_jobs() (crates/img-core/src/executor.rs:190-231)
 \* ---------------------------------------------------------------------------
 
-\* Line 139-142: early skip, in dry runs too, if not overwrite and output exists.
+\* Line 196-199: every job of the source goes through prepare_job() before
+\* processor.encode_all() (line 212) decodes the source for those that are ready.
+AllPrepared == \A j \in Jobs : job_pc[j] /= "start"
+
+\* Line 239-242: early skip, in dry runs too, if not overwrite and output exists.
 JobSkipExisting(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "start"
@@ -124,7 +129,7 @@ JobSkipExisting(j) ==
     /\ job_outcome' = [job_outcome EXCEPT ![j] = "skipped"]
     /\ UNCHANGED <<config_vars, fs_vars, phase, job_oversized, reloc_pc, reloc_status>>
 
-\* Line 144-145: processor.validate_input() succeeds.
+\* Line 244-245: processor.validate_input() succeeds.
 JobValidateOk(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "start"
@@ -132,7 +137,7 @@ JobValidateOk(j) ==
     /\ job_pc' = [job_pc EXCEPT ![j] = "validated"]
     /\ UNCHANGED <<config_vars, fs_vars, phase, job_outcome, job_oversized, reloc_pc, reloc_status>>
 
-\* Line 146-148: processor.validate_input() returns JobError::OversizedVariant.
+\* Line 246-248: processor.validate_input() returns JobError::OversizedVariant.
 JobValidateOversized(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "start"
@@ -142,7 +147,7 @@ JobValidateOversized(j) ==
     /\ job_oversized' = [job_oversized EXCEPT ![j] = TRUE]
     /\ UNCHANGED <<config_vars, fs_vars, phase, reloc_pc, reloc_status>>
 
-\* Line 149-151: processor.validate_input() returns JobError::Failed.
+\* Line 249-251: processor.validate_input() returns JobError::Failed.
 JobValidateFailed(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "start"
@@ -151,7 +156,7 @@ JobValidateFailed(j) ==
     /\ job_outcome' = [job_outcome EXCEPT ![j] = "failed"]
     /\ UNCHANGED <<config_vars, fs_vars, phase, job_oversized, reloc_pc, reloc_status>>
 
-\* Line 154-159: dry_run returns JobOutcome::Planned without writing.
+\* Line 254-259: dry_run returns JobOutcome::Planned without writing.
 JobDryRunPlan(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "validated"
@@ -160,17 +165,20 @@ JobDryRunPlan(j) ==
     /\ job_outcome' = [job_outcome EXCEPT ![j] = "planned"]
     /\ UNCHANGED <<config_vars, fs_vars, phase, job_oversized, reloc_pc, reloc_status>>
 
-\* Line 161-195: symlink check, stat source, and processor.encode() succeed.
+\* Line 261-288: symlink check and stat source succeed. Line 212: processor.encode_all() passes
+\* the encoded bytes of this job to write_job().
 JobEncodeOk(j) ==
     /\ phase = "jobs"
+    /\ AllPrepared
     /\ job_pc[j] = "validated"
     /\ ~dry_run
     /\ job_pc' = [job_pc EXCEPT ![j] = "encoded"]
     /\ UNCHANGED <<config_vars, fs_vars, phase, job_outcome, job_oversized, reloc_pc, reloc_status>>
 
-\* Line 196-198: processor.encode() returns JobError::OversizedVariant.
+\* Line 313-315: processor.encode_all() reports JobError::OversizedVariant.
 JobEncodeOversized(j) ==
     /\ phase = "jobs"
+    /\ AllPrepared
     /\ job_pc[j] = "validated"
     /\ ~dry_run
     /\ job_pc' = [job_pc EXCEPT ![j] = "done"]
@@ -178,7 +186,8 @@ JobEncodeOversized(j) ==
     /\ job_oversized' = [job_oversized EXCEPT ![j] = TRUE]
     /\ UNCHANGED <<config_vars, fs_vars, phase, reloc_pc, reloc_status>>
 
-\* Line 161-201: symlink check, stat source, or processor.encode() fails.
+\* Line 261-288: symlink check or stat source fails. Line 316-318: decoding the source fails, which
+\* is reported for each job, or encoding this one does. Line 225-228: there is no result for this job.
 JobEncodeFailed(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "validated"
@@ -187,7 +196,7 @@ JobEncodeFailed(j) ==
     /\ job_outcome' = [job_outcome EXCEPT ![j] = "failed"]
     /\ UNCHANGED <<config_vars, fs_vars, phase, job_oversized, reloc_pc, reloc_status>>
 
-\* Line 205-208: --only-smaller skips when encoded bytes >= source bytes.
+\* Line 322-325: --only-smaller skips when encoded bytes >= source bytes.
 JobSkipNotSmaller(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "encoded"
@@ -196,7 +205,7 @@ JobSkipNotSmaller(j) ==
     /\ job_outcome' = [job_outcome EXCEPT ![j] = "skipped"]
     /\ UNCHANGED <<config_vars, fs_vars, phase, job_oversized, reloc_pc, reloc_status>>
 
-\* Line 210-294: post-encode symlink check + write_atomic() persists output.
+\* Line 327-363: post-encode symlink check + write_atomic() (line 391-411) persists output.
 \* When overwrite = FALSE, persist_noclobber only succeeds if output is absent.
 JobWriteAtomicOk(j) ==
     /\ phase = "jobs"
@@ -209,7 +218,7 @@ JobWriteAtomicOk(j) ==
     /\ job_outcome' = [job_outcome EXCEPT ![j] = "optimized"]
     /\ UNCHANGED <<config_vars, source_present, archive_state, archive_clobbered, phase, job_oversized, reloc_pc, reloc_status>>
 
-\* Line 210-294: post-encode symlink check, mkdir, or write_atomic() fails (no file mutation).
+\* Line 327-357: post-encode symlink check, mkdir, or write_atomic() fails (no file mutation).
 JobWriteAtomicFailed(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "encoded"
@@ -218,7 +227,7 @@ JobWriteAtomicFailed(j) ==
     /\ UNCHANGED <<config_vars, fs_vars, phase, job_oversized, reloc_pc, reloc_status>>
 
 \* ---------------------------------------------------------------------------
-\* Barrier between Phase 1 and Phase 2 (crates/img-core/src/executor.rs:58-102)
+\* Barrier between Phase 1 and Phase 2 (crates/img-core/src/executor.rs:78-128)
 \* ---------------------------------------------------------------------------
 
 EnterRelocation ==
@@ -236,10 +245,22 @@ FinishWithoutRelocation ==
     /\ UNCHANGED <<config_vars, fs_vars, job_pc, job_outcome, job_oversized, reloc_pc, reloc_status>>
 
 \* ---------------------------------------------------------------------------
-\* Phase 2: relocate_source() (crates/img-core/src/executor.rs:296-380)
+\* Phase 2: relocate_source() (crates/img-core/src/executor.rs:413-456)
 \* ---------------------------------------------------------------------------
 
-\* Line 306-359: symlink check, mkdir, NamedTempFile, copy source bytes, flush.
+\* Line 423-439: symlink check, mkdir. Line 461-464: fs::hard_link(source, archive) gives the source
+\* a second name in one step. Like persist_noclobber, it only succeeds if there is no archive yet.
+RelocLinkOk ==
+    /\ phase = "relocate"
+    /\ reloc_pc = "idle"
+    /\ archive_state = "absent"
+    /\ archive_clobbered' = (archive_clobbered \/ (archive_state = "preexisting"))
+    /\ archive_state' = "archived"
+    /\ reloc_pc' = "archived"
+    /\ UNCHANGED <<config_vars, source_present, output_state, output_clobbered, output_mutated, phase, job_pc, job_outcome, job_oversized, reloc_status>>
+
+\* Line 466: the source is no regular file or cannot be linked, for whatever reason, so
+\* copy_to_archive() takes over. Line 471-506: NamedTempFile, copy source bytes, flush.
 RelocStageOk ==
     /\ phase = "relocate"
     /\ reloc_pc = "idle"
@@ -254,7 +275,7 @@ RelocStageFailed ==
     /\ phase' = "done"
     /\ UNCHANGED <<config_vars, fs_vars, job_pc, job_outcome, job_oversized>>
 
-\* Line 361: tmp.persist_noclobber(archive) publishes archive only if absent.
+\* Line 508: tmp.persist_noclobber(archive) publishes archive only if absent.
 RelocPersistArchiveOk ==
     /\ phase = "relocate"
     /\ reloc_pc = "staged"
@@ -264,7 +285,7 @@ RelocPersistArchiveOk ==
     /\ reloc_pc' = "archived"
     /\ UNCHANGED <<config_vars, source_present, output_state, output_clobbered, output_mutated, phase, job_pc, job_outcome, job_oversized, reloc_status>>
 
-\* Line 361-367: persist_noclobber fails (archive exists or I/O error).
+\* Line 508-514: persist_noclobber fails (archive exists or I/O error).
 RelocPersistArchiveFailed ==
     /\ phase = "relocate"
     /\ reloc_pc = "staged"
@@ -273,7 +294,7 @@ RelocPersistArchiveFailed ==
     /\ phase' = "done"
     /\ UNCHANGED <<config_vars, fs_vars, job_pc, job_outcome, job_oversized>>
 
-\* Line 369-379: fs::remove_file(source) after archive is published.
+\* Line 445-455: fs::remove_file(source) after archive is published.
 RelocRemoveSourceOk ==
     /\ phase = "relocate"
     /\ reloc_pc = "archived"
@@ -283,7 +304,7 @@ RelocRemoveSourceOk ==
     /\ phase' = "done"
     /\ UNCHANGED <<config_vars, output_state, output_clobbered, output_mutated, archive_state, archive_clobbered, job_pc, job_outcome, job_oversized>>
 
-\* Line 369-375: fs::remove_file(source) fails; both source and archive remain intact.
+\* Line 445-451: fs::remove_file(source) fails; both source and archive remain intact.
 RelocRemoveSourceFailed ==
     /\ phase = "relocate"
     /\ reloc_pc = "archived"
@@ -322,6 +343,7 @@ Next ==
     \/ ExternalArchiveAppears
     \/ EnterRelocation
     \/ FinishWithoutRelocation
+    \/ RelocLinkOk
     \/ RelocStageOk
     \/ RelocStageFailed
     \/ RelocPersistArchiveOk

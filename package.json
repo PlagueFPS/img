@@ -25,7 +25,7 @@
   },
   "scripts": {
     "build": "cargo build --release --bin img",
-    "bench": "node --experimental-strip-types tools/bench/webp.ts",
+    "bench": "node --experimental-strip-types tools/bench/cli.ts",
     "test": "cargo test --workspace && cargo build --release --bin img && vp test",
     "check": "vp check && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings",
     "lint": "vp lint",

@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+flate2.workspace = true
 gif.workspace = true
 img-core = { path = "../img-core" }
 img-parts.workspace = true
@@ -16,8 +17,10 @@ oxideav-avif.workspace = true
 png.workspace = true
 quantette.workspace = true
 ravif.workspace = true
+rayon.workspace = true
 resvg.workspace = true
 rgb.workspace = true
+simd-adler32.workspace = true
 thiserror.workspace = true
 tiff.workspace = true
 webp.workspace = true

@@ -1,11 +1,12 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use img_core::{
     CoreError, ImageProcessor, InputInfo, InspectResult, Job, JobError, JobOutcome, JobResult,
-    OptimizeConfig, OutputFormat, RelocationStatus, ReportEnvelope, ResizeSpec, SizeMetrics,
-    SkipReason, default_concurrency, execute, plan, summarize,
+    OptimizeConfig, OutputFormat, Parallelism, RelocationStatus, ReportEnvelope, ResizeSpec,
+    SizeMetrics, SkipReason, default_concurrency, execute, inspect_all, plan, summarize,
 };
 use tempfile::TempDir;
 
@@ -506,4 +507,262 @@ fn config_validation_and_default_concurrency() {
 
     cfg.format = OutputFormat::Webp;
     assert!(cfg.validate().is_ok());
+}
+
+/// Takes note of which jobs come together, and finishes them in reverse order.
+#[derive(Default)]
+struct GroupingProcessor {
+    groups: Mutex<Vec<(PathBuf, usize, Parallelism)>>,
+}
+
+impl ImageProcessor for GroupingProcessor {
+    fn validate_encoder(&self, config: &OptimizeConfig) -> Result<(), CoreError> {
+        config.validate()
+    }
+
+    fn validate_input(&self, _job: &Job, _config: &OptimizeConfig) -> Result<InputInfo, JobError> {
+        Ok(InputInfo::default())
+    }
+
+    fn encode(
+        &self,
+        job: &Job,
+        _config: &OptimizeConfig,
+        _input: &InputInfo,
+    ) -> Result<Vec<u8>, JobError> {
+        Ok(job.output.to_string_lossy().into_owned().into_bytes())
+    }
+
+    fn encode_all(
+        &self,
+        jobs: &[(&Job, &InputInfo)],
+        config: &OptimizeConfig,
+        parallelism: Parallelism,
+        done: &(dyn Fn(usize, Result<Vec<u8>, JobError>) + Sync),
+    ) {
+        let source = jobs[0].0.source.clone();
+        assert!(jobs.iter().all(|(job, _)| job.source == source));
+        let group = (source, jobs.len(), parallelism);
+        self.groups.lock().unwrap().push(group);
+        for (index, (job, input)) in jobs.iter().enumerate().rev() {
+            match job.resize {
+                // Says nothing about this one.
+                ResizeSpec::Width { width: 13 } => {}
+                ResizeSpec::Width { width: 14 } => {
+                    done(index, Err(JobError::Failed("no".to_owned())));
+                }
+                _ => done(index, self.encode(job, config, input)),
+            }
+        }
+    }
+
+    fn inspect(&self, path: &Path) -> Result<InspectResult, CoreError> {
+        let name = path.to_string_lossy();
+        if name.contains("bad") {
+            return Err(CoreError::InvalidConfig(name.into_owned()));
+        }
+        Ok(InspectResult {
+            path: path.to_path_buf(),
+            format: "mock".to_owned(),
+            width: 1,
+            height: 1,
+            bytes: 1,
+            has_alpha: false,
+            orientation: 1,
+            animated: false,
+            frame_count: 1,
+            has_exif: false,
+            has_icc: false,
+            has_xmp: false,
+        })
+    }
+}
+
+#[test]
+fn executor_encodes_each_source_once_and_reports_in_the_order_of_the_plan() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    for number in 0..12 {
+        write_bytes(&src.join(format!("{number}.jpg")), b"original");
+    }
+    let mut cfg = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
+    cfg.sizes = vec![10, 20, 30];
+    cfg.concurrency = 4;
+
+    let mut jobs = plan(&cfg).unwrap();
+    // Jobs of the same source need not be next to each other.
+    jobs.sort_by_key(|job| std::cmp::Reverse(job.output.clone()));
+    let planned: Vec<_> = jobs.iter().map(|job| job.output.clone()).collect();
+
+    let processor = GroupingProcessor::default();
+    let results = execute(&cfg, jobs, &processor);
+    let reported: Vec<_> = results.iter().map(|it| it.output.clone()).collect();
+    assert_eq!(reported, planned);
+    for result in &results {
+        assert!(matches!(result.outcome, JobOutcome::Optimized { .. }));
+        let written = fs::read_to_string(&result.output).unwrap();
+        assert_eq!(Path::new(&written), result.output);
+    }
+
+    let mut groups = processor.groups.into_inner().unwrap();
+    // The last image to start may use the threads that have nothing left to start.
+    let within = groups
+        .iter()
+        .filter(|it| it.2 == Parallelism::WithinImage)
+        .count();
+    assert_eq!(within, 1);
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    groups.dedup_by(|a, b| a.0 == b.0);
+    assert_eq!(groups.len(), 12);
+    assert!(groups.iter().all(|&(_, jobs, _)| jobs == 4));
+}
+
+#[test]
+fn executor_uses_spare_threads_within_images() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    for number in 0..5 {
+        write_bytes(&src.join(format!("{number}.jpg")), b"original");
+    }
+    let mut cfg = OptimizeConfig::new(vec![src], dir.path().join("out"));
+    cfg.concurrency = 4;
+    // With these done, two are left for four threads.
+    for number in 0..3 {
+        write_bytes(&dir.path().join(format!("out/{number}.webp")), b"done");
+    }
+    let processor = GroupingProcessor::default();
+    let results = execute(&cfg, plan(&cfg).unwrap(), &processor);
+    let is_skipped = |it: &&JobResult| matches!(it.outcome, JobOutcome::Skipped { .. });
+    assert_eq!(results.iter().filter(is_skipped).count(), 3);
+    let groups = processor.groups.into_inner().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert!(groups.iter().all(|it| it.2 == Parallelism::WithinImage));
+}
+
+#[test]
+fn executor_keeps_the_original_if_a_job_fails_or_ends_without_a_result() {
+    for (width, message) in [(13, "Encoding ended without a result."), (14, "no")] {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("photo.jpg");
+        let archive = dir.path().join("archive");
+        write_bytes(&src, b"original");
+        let mut cfg = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
+        cfg.sizes = vec![width, 20];
+        cfg.move_dir = Some(archive.clone());
+        let results = execute(&cfg, plan(&cfg).unwrap(), &GroupingProcessor::default());
+        assert!(matches!(results[0].outcome, JobOutcome::Optimized { .. }));
+        assert_eq!(
+            results[1].outcome,
+            JobOutcome::Failed {
+                error: message.to_owned()
+            }
+        );
+        assert!(matches!(results[2].outcome, JobOutcome::Optimized { .. }));
+        assert_eq!(fs::read(&src).unwrap(), b"original");
+        assert!(!archive.exists());
+    }
+}
+
+/// Creates the archive in between planning and moving, as another program could.
+struct RacingProcessor(PathBuf);
+
+impl ImageProcessor for RacingProcessor {
+    fn validate_encoder(&self, config: &OptimizeConfig) -> Result<(), CoreError> {
+        config.validate()
+    }
+
+    fn validate_input(&self, _job: &Job, _config: &OptimizeConfig) -> Result<InputInfo, JobError> {
+        Ok(InputInfo::default())
+    }
+
+    fn encode(
+        &self,
+        _job: &Job,
+        _config: &OptimizeConfig,
+        _input: &InputInfo,
+    ) -> Result<Vec<u8>, JobError> {
+        write_bytes(&self.0, b"from someone else");
+        Ok(b"optimized".to_vec())
+    }
+
+    fn inspect(&self, _path: &Path) -> Result<InspectResult, CoreError> {
+        Err(CoreError::NotImplemented("mock".to_owned()))
+    }
+}
+
+#[test]
+fn executor_never_replaces_an_archive_that_appears_late() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("photo.jpg");
+    let archive = dir.path().join("archive");
+    write_bytes(&src, b"original");
+    let mut cfg = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
+    cfg.move_dir = Some(archive.clone());
+
+    let processor = RacingProcessor(archive.join("photo.jpg"));
+    let results = execute(&cfg, plan(&cfg).unwrap(), &processor);
+    assert!(matches!(
+        results[0].relocation,
+        Some(RelocationStatus::Failed { .. })
+    ));
+    assert_eq!(fs::read(&src).unwrap(), b"original");
+    assert_eq!(
+        fs::read(archive.join("photo.jpg")).unwrap(),
+        b"from someone else"
+    );
+    // No staging file is left behind either.
+    assert_eq!(fs::read_dir(&archive).unwrap().count(), 1);
+}
+
+#[test]
+fn executor_moves_the_file_itself_and_copies_across_filesystems() {
+    use std::os::unix::fs::MetadataExt;
+
+    let shared_memory = Path::new("/dev/shm");
+    let dir = TempDir::new().unwrap();
+    let mut archives = vec![TempDir::new().unwrap()];
+    if let Ok(other) = TempDir::new_in(shared_memory) {
+        archives.push(other);
+    }
+    for archive in archives {
+        let src = dir.path().join("photo.jpg");
+        write_bytes(&src, b"original");
+        let before = fs::metadata(&src).unwrap();
+        let is_same_filesystem = fs::metadata(archive.path()).unwrap().dev() == before.dev();
+
+        let mut cfg = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
+        cfg.overwrite = true;
+        cfg.move_dir = Some(archive.path().canonicalize().unwrap());
+        let results = execute(&cfg, plan(&cfg).unwrap(), &MockProcessor::default());
+        assert!(matches!(
+            results[0].relocation,
+            Some(RelocationStatus::Moved { .. })
+        ));
+        assert!(!src.exists());
+        let moved = archive.path().join("photo.jpg");
+        assert_eq!(fs::read(&moved).unwrap(), b"original");
+        let after = fs::metadata(&moved).unwrap();
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(after.nlink(), 1);
+        assert_eq!(after.ino() == before.ino(), is_same_filesystem);
+        assert_eq!(fs::read_dir(archive.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn inspect_all_keeps_the_order_and_reports_the_first_error() {
+    let processor = GroupingProcessor::default();
+    let good: Vec<PathBuf> = (0..40).map(|i| format!("{i}.jpg").into()).collect();
+    for concurrency in [0, 1, 8] {
+        let results = inspect_all(&good, concurrency, &processor).unwrap();
+        let paths: Vec<_> = results.into_iter().map(|it| it.path).collect();
+        assert_eq!(paths, good);
+
+        let mut mixed = good.clone();
+        mixed[7] = "bad-first.jpg".into();
+        mixed[33] = "bad-second.jpg".into();
+        let err = inspect_all(&mixed, concurrency, &processor).unwrap_err();
+        assert!(err.to_string().contains("bad-first.jpg"), "{err}");
+    }
+    assert!(inspect_all(&[], 4, &processor).unwrap().is_empty());
 }

@@ -28,7 +28,7 @@ export const state = (v) => {
     return "Done (source kept)";
   }
   if (v.phase === "relocate") {
-    if (v.reloc_pc === "idle") return "Relocating (staging archive)";
+    if (v.reloc_pc === "idle") return "Relocating (linking or staging archive)";
     if (v.reloc_pc === "staged") return "Relocating (publishing archive)";
     if (v.reloc_pc === "archived") return "Relocating (removing source)";
     return "Relocating";
@@ -54,6 +54,7 @@ export const step = (action, from, to) => {
   if (action === "JobWriteAtomicFailed") return "job atomic write fails";
   if (action === "EnterRelocation") return "all jobs done [eligible for --move]";
   if (action === "FinishWithoutRelocation") return "all jobs done [not eligible for --move]";
+  if (action === "RelocLinkOk") return "original linked into archive";
   if (action === "RelocStageOk") return "original copied to archive staging";
   if (action === "RelocStageFailed") return "archive staging fails";
   if (action === "RelocPersistArchiveOk") return "archive published atomically";

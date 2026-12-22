@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use img_core::Parallelism;
+
 use crate::error::CodecError;
 
 pub const MAX_INPUT_PIXELS: u64 = 268_402_689;
@@ -233,6 +235,8 @@ pub struct EncodeOptions {
     pub palette: bool,
     pub progressive: bool,
     pub preserve_metadata: bool,
+    /// Does not change the output.
+    pub parallelism: Parallelism,
 }
 
 impl Default for EncodeOptions {
@@ -245,6 +249,7 @@ impl Default for EncodeOptions {
             palette: false,
             progressive: false,
             preserve_metadata: false,
+            parallelism: Parallelism::default(),
         }
     }
 }

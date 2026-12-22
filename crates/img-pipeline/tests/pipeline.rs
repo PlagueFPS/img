@@ -1,11 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use img_codecs::{
     AnimationData, CodecRegistry, DecodeOptions, EncodeInput, EncodeOptions, Frame, ImageMetadata,
 };
 use img_core::{
-    FitMode, ImageProcessor, Job, JobError, OptimizeConfig, OutputFormat, Position, ResizeSpec,
+    FitMode, ImageProcessor, Job, JobError, OptimizeConfig, OutputFormat, Parallelism, Position,
+    ResizeSpec,
 };
 use img_pipeline::{PipelineProcessor, parse_color};
 use tempfile::TempDir;
@@ -507,4 +509,122 @@ fn notice_explains_only_outputs_limited_by_missing_upscale() {
     assert_eq!(notice(80, 0, FitMode::Inside, false), None);
     assert_eq!(notice(40, 0, FitMode::Inside, false), None);
     assert_eq!(notice(200, 20, FitMode::Inside, false), None);
+}
+
+#[test]
+fn encoding_all_sizes_at_once_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (width, height) = (300, 200);
+    let mut rgba = solid_rgba(width, height, [10, 20, 30, 255]);
+    for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[0] = (index % 251) as u8;
+        px[1] = (index / 300) as u8;
+        px[3] = if index % 300 < 90 { 100 } else { 255 };
+    }
+    let rotated = ImageMetadata {
+        exif: Some(sample_exif_orientation(6)),
+        ..ImageMetadata::default()
+    };
+    let png = write_png(dir.path(), "rotated.png", width, height, &rgba, &rotated);
+    let svg = dir.path().join("drawing.svg");
+    fs::write(
+        &svg,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><circle cx="150" cy="100" r="90" fill="#c40"/></svg>"##,
+    )
+    .unwrap();
+
+    let processor = PipelineProcessor::new();
+    for source in [png, svg, repo_fixture("test2.png")] {
+        for (format, metadata, flatten) in [
+            (OutputFormat::Webp, false, false),
+            (OutputFormat::Png, true, false),
+            (OutputFormat::Jpeg, true, false),
+            (OutputFormat::Tiff, false, true),
+        ] {
+            let mut config = OptimizeConfig::new(vec![source.clone()], dir.path().join("out"));
+            config.format = format;
+            config.metadata = metadata;
+            config.flatten = flatten;
+            let mut jobs = Vec::new();
+            for resize in [
+                ResizeSpec::Configured,
+                ResizeSpec::Width { width: 64 },
+                ResizeSpec::Width { width: 120 },
+            ] {
+                jobs.push(Job {
+                    source: source.clone(),
+                    output: dir.path().join("out/unused"),
+                    archive: None,
+                    resize,
+                });
+            }
+            let infos: Vec<_> = jobs
+                .iter()
+                .map(|job| processor.validate_input(job, &config).unwrap())
+                .collect();
+            let pairs: Vec<_> = jobs.iter().zip(&infos).collect();
+            let expected: Vec<_> = pairs
+                .iter()
+                .map(|(job, info)| processor.encode(job, &config, info).unwrap())
+                .collect();
+            for parallelism in [Parallelism::AcrossImages, Parallelism::WithinImage] {
+                let encoded = Mutex::new(vec![Vec::new(); jobs.len()]);
+                processor.encode_all(&pairs, &config, parallelism, &|index, result| {
+                    encoded.lock().unwrap()[index] = result.unwrap();
+                });
+                assert!(
+                    encoded.into_inner().unwrap() == expected,
+                    "{format} from {} {parallelism:?}",
+                    source.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dry_run_finds_damaged_frames_and_a_real_run_fails_on_them() {
+    let dir = TempDir::new().unwrap();
+    let rgba: Vec<u8> = (0..64 * 64 * 4_u32)
+        .map(|i| if i % 4 == 3 { 255 } else { (i * i % 199) as u8 })
+        .collect();
+    let input = EncodeInput {
+        width: 64,
+        height: 64,
+        rgba: &rgba,
+        has_alpha: false,
+        metadata: &ImageMetadata::default(),
+        animation: None,
+    };
+    let mut gif = CodecRegistry::new()
+        .encode(OutputFormat::Gif, &input, &EncodeOptions::default())
+        .unwrap();
+    // Ends the data of the frame after a few blocks, then the file as usual.
+    let block = gif
+        .windows(2)
+        .rposition(|two| two[0] == 0xFF && two[1] != 0xFF)
+        .unwrap();
+    gif.truncate(block);
+    gif.extend_from_slice(&[0x00, 0x3B]);
+    let source = dir.path().join("damaged.gif");
+    fs::write(&source, gif).unwrap();
+
+    let processor = PipelineProcessor::new();
+    assert!(processor.inspect(&source).is_err());
+    let mut config = OptimizeConfig::new(vec![source.clone()], dir.path().join("out"));
+    let job = Job {
+        source,
+        output: dir.path().join("out/damaged.webp"),
+        archive: None,
+        resize: ResizeSpec::Configured,
+    };
+    config.dry_run = true;
+    assert!(processor.validate_input(&job, &config).is_err());
+
+    config.dry_run = false;
+    let failed = match processor.validate_input(&job, &config) {
+        Err(_) => true,
+        Ok(info) => processor.encode(&job, &config, &info).is_err(),
+    };
+    assert!(failed);
 }

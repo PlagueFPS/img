@@ -32,7 +32,7 @@ impl CoreError {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum JobError {
     #[error("{0}")]
     OversizedVariant(String),

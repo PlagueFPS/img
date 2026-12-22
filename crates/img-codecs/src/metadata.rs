@@ -113,6 +113,15 @@ pub fn extract_jpeg_metadata(bytes: &[u8]) -> ImageMetadata {
     }
 }
 
+/// Whether `head` has all of a JPEG's segments up to the image data, which is all that
+/// `extract_jpeg_metadata` looks at.
+pub fn has_whole_jpeg_header(head: &[u8]) -> bool {
+    Jpeg::from_bytes(Bytes::copy_from_slice(head)).is_ok_and(|jpeg| {
+        let last = jpeg.segments().last();
+        last.is_some_and(|segment| segment.marker() == markers::SOS)
+    })
+}
+
 pub fn inject_jpeg_metadata(encoded: Vec<u8>, meta: &ImageMetadata) -> Vec<u8> {
     if meta.is_empty() {
         return encoded;

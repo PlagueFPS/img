@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, MulDiv, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use img_codecs::{CodecError, MAX_INPUT_PIXELS, try_alloc_rgba};
@@ -426,19 +428,23 @@ pub fn flatten_rgba(rgba: &mut [u8], background: [u8; 4]) {
     }
 }
 
+/// Width, height, pixels, and whether any of them are translucent.
+type Transformed<'a> = (u32, u32, Cow<'a, [u8]>, bool);
+
+/// Drops `rgba` as soon as it is not needed any more, if it is owned.
 pub fn apply_transform(
-    rgba: Vec<u8>,
+    rgba: Cow<'_, [u8]>,
     src_w: u32,
     src_h: u32,
     has_alpha: bool,
     plan: TransformPlan,
     background: [u8; 4],
-) -> Result<(u32, u32, Vec<u8>, bool), CodecError> {
+) -> Result<Transformed<'_>, CodecError> {
     match plan {
         TransformPlan::Keep => Ok((src_w, src_h, rgba, has_alpha)),
         TransformPlan::ResizeOnly { width, height } => {
             let resized = resize_rgba_simd(&rgba, src_w, src_h, width, height, has_alpha)?;
-            Ok((width, height, resized, has_alpha))
+            Ok((width, height, resized.into(), has_alpha))
         }
         TransformPlan::Cover {
             scaled_width,
@@ -451,6 +457,7 @@ pub fn apply_transform(
                 rgba
             } else {
                 resize_rgba_simd(&rgba, src_w, src_h, scaled_width, scaled_height, has_alpha)?
+                    .into()
             };
             let (cx, cy) = match position {
                 Position::Entropy | Position::Attention => smart_crop_offset(
@@ -466,7 +473,7 @@ pub fn apply_transform(
                 }
             };
             let cropped = crop_rgba(&scaled, scaled_width, cx, cy, crop_width, crop_height)?;
-            Ok((crop_width, crop_height, cropped, has_alpha))
+            Ok((crop_width, crop_height, cropped.into(), has_alpha))
         }
         TransformPlan::Contain {
             fitted_width,
@@ -479,6 +486,7 @@ pub fn apply_transform(
                 rgba
             } else {
                 resize_rgba_simd(&rgba, src_w, src_h, fitted_width, fitted_height, has_alpha)?
+                    .into()
             };
             let (ox, oy) = compass_offset(
                 canvas_width,
@@ -495,7 +503,7 @@ pub fn apply_transform(
                 background,
             )?;
             let out_alpha = has_alpha || background[3] < 255;
-            Ok((canvas_width, canvas_height, padded, out_alpha))
+            Ok((canvas_width, canvas_height, padded.into(), out_alpha))
         }
     }
 }

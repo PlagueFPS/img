@@ -13,7 +13,8 @@ use display::PathDisplay;
 use img_core::{
     CliErrorEnvelope, CoreError, FitMode, ImageProcessor, InspectResult, JobOutcome, JobResult,
     OptimizeConfig, OutputFormat, Position, RelocationStatus, ReportEnvelope, SizeMetrics,
-    SkipReason, dedupe_sizes, execute, find_images, plan, summarize, system_default_concurrency,
+    SkipReason, dedupe_sizes, execute, find_images, inspect_all, plan, summarize,
+    system_default_concurrency,
 };
 use img_pipeline::PipelineProcessor;
 use upgrade::{UpgradeOptions, UpgradeReport, UpgradeStatus};
@@ -583,13 +584,10 @@ fn run_inspect(args: &InspectArgs, processor: &dyn ImageProcessor) -> ExitCode {
         Err(err) => return emit_error(&err.to_string(), args.json),
     };
 
-    let mut inspected = Vec::with_capacity(inputs.len());
-    for path in &inputs {
-        match processor.inspect(path) {
-            Ok(info) => inspected.push(info),
-            Err(err) => return emit_error(&err.to_string(), args.json),
-        }
-    }
+    let inspected = match inspect_all(&inputs, system_default_concurrency(), processor) {
+        Ok(inspected) => inspected,
+        Err(err) => return emit_error(&err.to_string(), args.json),
+    };
 
     if args.json {
         match serde_json::to_string(&inspected) {

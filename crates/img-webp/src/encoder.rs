@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::riff::{self, Bitstream};
+use crate::threads::Threads;
 use crate::{alpha, lossless, lossy, slice};
 
 // https://github.com/webmproject/libwebp/blob/4fa21912338357f89e4fd51cf2368325b59e9bd9/src/webp/encode.h#L298
@@ -33,6 +34,19 @@ pub fn encode(
     compression: Compression,
     metadata: WebpMetadata<'_>,
 ) -> Result<Vec<u8>> {
+    encode_with_threads(rgba, width, height, compression, metadata, 1)
+}
+
+/// The same as `encode`, on up to `threads` threads of the current rayon pool. Their number does
+/// not change the output. Only lossy compression makes use of more than one.
+pub fn encode_with_threads(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    compression: Compression,
+    metadata: WebpMetadata<'_>,
+    threads: usize,
+) -> Result<Vec<u8>> {
     if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
         return Err(Error::InvalidDimensions);
     }
@@ -57,7 +71,10 @@ pub fn encode(
             riff::write(width, height, has_alpha, bitstream, metadata)
         }
         Compression::Lossy { quality } => {
-            let image = lossy::encoder::encode(pixels, width, height, has_alpha, quality.min(100))?;
+            let macroblocks = width.div_ceil(16) * height.div_ceil(16);
+            let threads = Threads::worthwhile(threads, macroblocks);
+            let quality = quality.min(100);
+            let image = lossy::encoder::encode(pixels, width, height, has_alpha, quality, threads)?;
             let alpha = has_alpha
                 .then(|| alpha::encoder::encode(pixels, width, height))
                 .transpose()?;

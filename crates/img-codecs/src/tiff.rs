@@ -1,11 +1,13 @@
 use std::io::Cursor;
 
-use tiff::ColorType;
 use tiff::decoder::{Decoder, DecodingResult, Limits};
-use tiff::encoder::colortype::{RGB8, RGBA8};
-use tiff::encoder::compression::DeflateLevel;
-use tiff::encoder::{Compression, TiffEncoder};
-use tiff::tags::Tag;
+use tiff::encoder::colortype::{self, RGB8, RGBA8};
+use tiff::encoder::compression::{CompressionAlgorithm, Deflate, DeflateLevel, Lzw};
+use tiff::encoder::{Rational, TiffEncoder};
+use tiff::tags::{CompressionMethod, Predictor, ResolutionUnit, SampleFormat, Tag};
+use tiff::{ColorType, TiffResult};
+
+use img_core::Parallelism;
 
 use crate::error::CodecError;
 use crate::registry::FormatCodec;
@@ -265,45 +267,160 @@ impl FormatCodec for TiffCodec {
     ) -> Result<Vec<u8>, CodecError> {
         let mut cursor = Cursor::new(Vec::new());
         let compression = if options.lossless {
-            Compression::Lzw
+            StripCompression::Lzw
         } else {
             let level = match options.compression {
                 0..=3 => DeflateLevel::Fast,
                 4..=6 => DeflateLevel::Balanced,
                 _ => DeflateLevel::Best,
             };
-            Compression::Deflate(level)
+            StripCompression::Deflate(level)
         };
 
-        let mut encoder = TiffEncoder::new(&mut cursor)
-            .map_err(|err| CodecError::Encode {
-                format: "tiff",
-                message: err.to_string(),
-            })?
-            .with_compression(compression);
-
         if image.has_alpha {
-            encoder
-                .write_image::<RGBA8>(image.width, image.height, image.rgba)
-                .map_err(|err| CodecError::Encode {
-                    format: "tiff",
-                    message: err.to_string(),
-                })?;
+            write_tiff::<RGBA8, 4>(&mut cursor, image, compression, options.parallelism)
         } else {
-            let mut rgb = Vec::with_capacity((image.rgba.len() / 4) * 3);
-            for px in image.rgba.as_chunks::<4>().0 {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
-            encoder
-                .write_image::<RGB8>(image.width, image.height, &rgb)
-                .map_err(|err| CodecError::Encode {
-                    format: "tiff",
-                    message: err.to_string(),
-                })?;
+            write_tiff::<RGB8, 3>(&mut cursor, image, compression, options.parallelism)
         }
+        .map_err(|err| CodecError::Encode {
+            format: "tiff",
+            message: err.to_string(),
+        })?;
 
         Ok(cursor.into_inner())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StripCompression {
+    Lzw,
+    Deflate(DeflateLevel),
+}
+
+impl StripCompression {
+    const fn tag(self) -> CompressionMethod {
+        match self {
+            Self::Lzw => CompressionMethod::LZW,
+            Self::Deflate(_) => CompressionMethod::Deflate,
+        }
+    }
+
+    fn compress(self, samples: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        match self {
+            Self::Lzw => Lzw.write_to(&mut out, samples)?,
+            Self::Deflate(level) => Deflate::with_level(level).write_to(&mut out, samples)?,
+        };
+        Ok(out)
+    }
+}
+
+/// The same file as from `TiffEncoder::write_image`, which compresses one strip after the other.
+fn write_tiff<C: colortype::ColorType, const SAMPLES: usize>(
+    out: &mut Cursor<Vec<u8>>,
+    image: &EncodeInput<'_>,
+    compression: StripCompression,
+    parallelism: Parallelism,
+) -> TiffResult<()> {
+    let row_bytes = image.width as usize * SAMPLES;
+    let rows_per_strip = 1_000_000_usize.div_ceil(row_bytes);
+    let pixels = image.rgba.as_chunks::<4>().0;
+    let strips: Vec<&[[u8; 4]]> = pixels
+        .chunks(rows_per_strip * image.width as usize)
+        .collect();
+    let compressed = parallelism.map(strips.len(), |index| {
+        let samples: Vec<u8> = strips[index]
+            .iter()
+            .flat_map(|px| px.first_chunk::<SAMPLES>().copied().unwrap_or([0; SAMPLES]))
+            .collect();
+        compression.compress(&samples)
+    });
+
+    let mut encoder = TiffEncoder::new(out)?;
+    let mut directory = encoder.image_directory()?;
+    directory.write_tag(Tag::ImageWidth, image.width)?;
+    directory.write_tag(Tag::ImageLength, image.height)?;
+    directory.write_tag(Tag::Compression, compression.tag().to_u16())?;
+    directory.write_tag(Tag::Predictor, Predictor::None.to_u16())?;
+    directory.write_tag(Tag::PhotometricInterpretation, C::TIFF_VALUE.to_u16())?;
+    directory.write_tag(Tag::RowsPerStrip, u32::try_from(rows_per_strip)?)?;
+    directory.write_tag(Tag::SamplesPerPixel, u16::try_from(SAMPLES)?)?;
+    directory.write_tag(Tag::XResolution, Rational { n: 1, d: 1 })?;
+    directory.write_tag(Tag::YResolution, Rational { n: 1, d: 1 })?;
+    directory.write_tag(Tag::ResolutionUnit, ResolutionUnit::None.to_u16())?;
+
+    let mut offsets = Vec::with_capacity(strips.len());
+    let mut byte_counts = Vec::with_capacity(strips.len());
+    for strip in compressed {
+        let strip = strip?;
+        offsets.push(u32::try_from(directory.write_data(strip.as_slice())?)?);
+        byte_counts.push(u32::try_from(strip.len())?);
+    }
+
+    directory.write_tag(Tag::BitsPerSample, C::BITS_PER_SAMPLE)?;
+    let sample_format: Vec<u16> = C::SAMPLE_FORMAT.iter().map(SampleFormat::to_u16).collect();
+    directory.write_tag(Tag::SampleFormat, sample_format.as_slice())?;
+    directory.write_tag(Tag::StripOffsets, offsets.as_slice())?;
+    directory.write_tag(Tag::StripByteCounts, byte_counts.as_slice())?;
+    directory.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use img_core::OutputFormat;
+
+    use super::*;
+    use crate::CodecRegistry;
+    use crate::types::ImageMetadata;
+
+    /// Several threads must not change the file, so this is about the encoder of the crate.
+    #[test]
+    fn strips_are_the_same_as_those_of_the_crate() {
+        for (width, height, has_alpha) in [(3, 2, true), (1000, 700, false), (1000, 700, true)] {
+            let rgba: Vec<u8> = (0..width * height * 4)
+                .map(|i| (i / 7 % 251) as u8 ^ (i % 5) as u8)
+                .collect();
+            let rgb: Vec<u8> = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b, _]| [r, g, b])
+                .collect();
+            for lossless in [false, true] {
+                let compression = if lossless {
+                    tiff::encoder::Compression::Lzw
+                } else {
+                    tiff::encoder::Compression::Deflate(DeflateLevel::Best)
+                };
+                let mut expected = Cursor::new(Vec::new());
+                let mut encoder = TiffEncoder::new(&mut expected)
+                    .unwrap()
+                    .with_compression(compression);
+                if has_alpha {
+                    encoder.write_image::<RGBA8>(width, height, &rgba).unwrap();
+                } else {
+                    encoder.write_image::<RGB8>(width, height, &rgb).unwrap();
+                }
+
+                let input = EncodeInput {
+                    width,
+                    height,
+                    rgba: &rgba,
+                    has_alpha,
+                    metadata: &ImageMetadata::default(),
+                    animation: None,
+                };
+                let options = EncodeOptions {
+                    lossless,
+                    compression: 9,
+                    parallelism: Parallelism::WithinImage,
+                    ..EncodeOptions::default()
+                };
+                let actual = CodecRegistry::new()
+                    .encode(OutputFormat::Tiff, &input, &options)
+                    .unwrap();
+                assert!(actual == expected.into_inner(), "{width} {lossless}");
+            }
+        }
     }
 }

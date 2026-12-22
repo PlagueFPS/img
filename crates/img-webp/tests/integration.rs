@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use img_webp::{
-    Compression, DecodedWebpMetadata, Error, WebpInfo, WebpMetadata, decode, encode, probe,
+    Compression, DecodedWebpMetadata, Error, WebpInfo, WebpMetadata, decode, encode,
+    encode_with_threads, probe,
 };
 
 const MAX_PIXELS: u64 = 100_000_000;
@@ -514,6 +515,41 @@ fn cross_decode_with_libwebp_synthetic_and_fixtures() {
             assert_eq!(ours.rgba, libwebp_img);
         } else {
             assert!(mean_abs_diff(&ours.rgba, &libwebp_img) < 1.0);
+        }
+    }
+}
+
+#[test]
+fn several_threads_make_the_same_file_as_one() {
+    let grain = |rgba: Vec<u8>| -> Vec<u8> {
+        let grain = |(i, byte): (usize, u8)| match i % 4 {
+            3 => byte,
+            _ => byte.wrapping_add((i.wrapping_mul(2_654_435_761) >> 13 & 15) as u8),
+        };
+        rgba.into_iter().enumerate().map(grain).collect()
+    };
+    for (width, height) in [(1, 1), (16, 700), (17, 33), (601, 733)] {
+        for rgba in [make_opaque_rgba, make_alpha_rgba].map(|make| grain(make(width, height))) {
+            for quality in [10, 80, 100] {
+                let encode = |threads| {
+                    encode_with_threads(
+                        &rgba,
+                        width,
+                        height,
+                        Compression::Lossy { quality },
+                        WebpMetadata::default(),
+                        threads,
+                    )
+                    .unwrap()
+                };
+                let one = encode(1);
+                for threads in [2, 16] {
+                    assert!(
+                        one == encode(threads),
+                        "{width}x{height} q{quality} on {threads} threads"
+                    );
+                }
+            }
         }
     }
 }
