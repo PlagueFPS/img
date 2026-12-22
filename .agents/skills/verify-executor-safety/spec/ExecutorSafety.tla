@@ -114,11 +114,10 @@ ExternalArchiveAppears ==
 \* Phase 1: run_single_job() workers (crates/img-core/src/executor.rs:126-239)
 \* ---------------------------------------------------------------------------
 
-\* Line 131-133: early skip if not dry_run, not overwrite, and output exists.
+\* Line 131-133: early skip, in dry runs too, if not overwrite and output exists.
 JobSkipExisting(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "start"
-    /\ ~dry_run
     /\ ~overwrite
     /\ output_state[j] /= "absent"
     /\ job_pc' = [job_pc EXCEPT ![j] = "done"]
@@ -129,7 +128,7 @@ JobSkipExisting(j) ==
 JobValidateOk(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "start"
-    /\ ~(~dry_run /\ ~overwrite /\ output_state[j] /= "absent")
+    /\ ~(~overwrite /\ output_state[j] /= "absent")
     /\ job_pc' = [job_pc EXCEPT ![j] = "validated"]
     /\ UNCHANGED <<config_vars, fs_vars, phase, job_outcome, job_oversized, reloc_pc, reloc_status>>
 
@@ -137,7 +136,7 @@ JobValidateOk(j) ==
 JobValidateOversized(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "start"
-    /\ ~(~dry_run /\ ~overwrite /\ output_state[j] /= "absent")
+    /\ ~(~overwrite /\ output_state[j] /= "absent")
     /\ job_pc' = [job_pc EXCEPT ![j] = "done"]
     /\ job_outcome' = [job_outcome EXCEPT ![j] = "failed"]
     /\ job_oversized' = [job_oversized EXCEPT ![j] = TRUE]
@@ -147,7 +146,7 @@ JobValidateOversized(j) ==
 JobValidateFailed(j) ==
     /\ phase = "jobs"
     /\ job_pc[j] = "start"
-    /\ ~(~dry_run /\ ~overwrite /\ output_state[j] /= "absent")
+    /\ ~(~overwrite /\ output_state[j] /= "absent")
     /\ job_pc' = [job_pc EXCEPT ![j] = "done"]
     /\ job_outcome' = [job_outcome EXCEPT ![j] = "failed"]
     /\ UNCHANGED <<config_vars, fs_vars, phase, job_oversized, reloc_pc, reloc_status>>

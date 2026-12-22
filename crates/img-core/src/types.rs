@@ -338,6 +338,8 @@ pub struct InputInfo {
     pub animated: bool,
     pub frame_delays_ms: Vec<u32>,
     pub loop_count: u32,
+    /// Something the user should know about the output, such as a requested size not reached.
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -381,6 +383,15 @@ impl SizeMetrics {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SkipReason {
+    /// The output file already exists and `--overwrite` is not set.
+    OutputExists,
+    /// The encoded output is not smaller than the source and `--only-smaller` is set.
+    NotSmaller,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum JobOutcome {
@@ -389,7 +400,9 @@ pub enum JobOutcome {
         #[serde(flatten)]
         metrics: SizeMetrics,
     },
-    Skipped,
+    Skipped {
+        reason: SkipReason,
+    },
     Planned,
     Failed {
         error: String,
@@ -406,6 +419,8 @@ pub struct JobResult {
     pub resize: ResizeSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relocation: Option<RelocationStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     #[serde(flatten)]
     pub outcome: JobOutcome,
 }
@@ -424,6 +439,7 @@ pub struct OptimizationSummary {
     pub skipped: usize,
     pub planned: usize,
     pub failed: usize,
+    /// Totals for completed writes. Each source counts once, however many outputs it has.
     #[serde(flatten)]
     pub metrics: SizeMetrics,
 }

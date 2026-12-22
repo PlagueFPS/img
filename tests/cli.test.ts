@@ -7,19 +7,20 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import sharp from "sharp";
 import { afterAll, expect, test } from "vite-plus/test";
 
 const bin = resolve("target/release/img");
 
-const root = mkdtempSync(join(tmpdir(), "img-rust-cli-test-"));
+const root = realpathSync(mkdtempSync(join(tmpdir(), "img-rust-cli-test-")));
 
 const source = join(root, "input");
 
@@ -108,6 +109,8 @@ interface JobRow {
   readonly savedBytes?: number;
   readonly reductionPercent?: number;
   readonly error?: string;
+  readonly reason?: string;
+  readonly notice?: string;
 }
 
 interface CompletedReport extends Metrics {
@@ -1623,7 +1626,11 @@ test.concurrent.each(["json", "summary-json", "human"] as const)(
 
       expect(rows).toHaveLength(3);
 
-      for (const row of rows) expect(row).toContain(`archive moved: ${destination}`);
+      for (const row of rows) {
+        expect(row).toContain(`archive moved: ${relative(root, destination)}`);
+        expect(row).not.toContain(root);
+      }
+
       expect(rows[2]).toContain("failed:");
       expect(rows[2]).toContain("exceeds source width 128");
     } else {
@@ -2059,7 +2066,7 @@ test.concurrent("--json array contract, --summary-json aggregate totals, and ski
   expect(aggSummary.optimized).toBe(3);
   expectMetrics(
     aggSummary,
-    statSync(input).size * 3,
+    statSync(input).size,
     ["photo.webp", "photo-16.webp", "photo-32.webp"].reduce(
       (total, file) => total + statSync(join(aggOut, file)).size,
       0,
@@ -2176,7 +2183,7 @@ test.concurrent("--only-smaller skips outputs >= source bytes and writes genuine
   const skipRes = await run(skipOut, ["--format", "tiff", "--only-smaller"], tinyPng);
 
   expect(skipRes.status).toBe(0);
-  expect(decodeRows(skipRes.stdout)[0]?.status).toBe("skipped");
+  expect(decodeRows(skipRes.stdout)[0]).toMatchObject({ status: "skipped", reason: "not-smaller" });
   expect(existsSync(join(skipOut, "tiny-solid.tiff"))).toBe(false);
   expect(existsSync(skipOut)).toBe(false);
 
@@ -2223,4 +2230,80 @@ test.concurrent("img completions bash exits 0 and emits a bash completion script
   expect(res.stderr).toBe("");
   expect(res.stdout).toContain("img");
   expect(res.stdout).toContain("complete");
+});
+
+test.concurrent("img inspect accepts directories, with --recursive for subdirectories", async () => {
+  const dir = join(root, "inspect-dir");
+  mkdirSync(join(dir, "nested"), { recursive: true });
+  copyFileSync(join(source, "nested", "second.png"), join(dir, "a.png"));
+  copyFileSync(join(source, "nested", "second.png"), join(dir, "nested", "b.png"));
+  writeFileSync(join(dir, "notes.txt"), "not an image");
+
+  const flat = await execImg(["inspect", "inspect-dir", "--json"]);
+
+  expect(flat.status).toBe(0);
+  expect(decodeInspect(flat.stdout).map((item) => item.path)).toEqual([
+    join("inspect-dir", "a.png"),
+  ]);
+
+  const deep = await execImg(["inspect", "inspect-dir", "--recursive", "--json"]);
+
+  expect(decodeInspect(deep.stdout).map((item) => item.path)).toEqual([
+    join("inspect-dir", "a.png"),
+    join("inspect-dir", "nested", "b.png"),
+  ]);
+
+  mkdirSync(join(root, "inspect-empty"));
+  const empty = await execImg(["inspect", "inspect-empty", "--json"]);
+
+  expect(empty.status).toBe(0);
+  expect(empty.stdout.trim()).toBe("[]");
+  expect(empty.stderr).toContain("No supported images in inspect-empty");
+});
+
+test.concurrent("human output explains skips and limited sizes, using relative paths unless --verbose", async () => {
+  const input = join("input", "nested", "second.png");
+  const output = join("human-out", "second.webp");
+  const args = ["optimize", input, "-o", "human-out", "--width", "2000"];
+
+  const first = await execImg(args);
+
+  expect(first.status).toBe(0);
+  expect(first.stdout).toContain(`optimized: ${input} -> ${output} (`);
+  expect(first.stdout).toContain(
+    "output is 567x324 because the source is too small for the requested width 2000; use --upscale",
+  );
+  expect(first.stdout).not.toContain(root);
+
+  const again = await execImg(args);
+
+  expect(again.status).toBe(0);
+  expect(again.stdout).toContain(
+    `skipped: ${input} -> ${output} (output exists; use --overwrite to replace it)`,
+  );
+
+  const verbose = await execImg([...args, "--verbose"]);
+
+  expect(verbose.stdout).toContain(`skipped: ${join(root, input)} -> ${join(root, output)}`);
+
+  const skipped = decodeRows((await execImg([...args, "--json"])).stdout);
+
+  expect(skipped[0]).toMatchObject({ source: join(root, input), reason: "output-exists" });
+
+  const dryRun = decodeRows((await execImg([...args, "--dry-run", "--json"])).stdout);
+
+  expect(dryRun[0]).toMatchObject({ status: "skipped", reason: "output-exists" });
+
+  const preview = decodeRows(
+    (await execImg([...args, "--overwrite", "--dry-run", "--json"])).stdout,
+  );
+
+  expect(preview[0]?.status).toBe("planned");
+  expect(preview[0]?.notice).toContain("output is 567x324");
+
+  const enlarged = decodeRows(
+    (await execImg([...args, "--overwrite", "--upscale", "--dry-run", "--json"])).stdout,
+  );
+
+  expect(enlarged[0]?.notice).toBeUndefined();
 });

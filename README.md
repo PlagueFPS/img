@@ -44,7 +44,7 @@ Preview planned writes as JSON, inspect image metadata, generate shell completio
 
 ```sh
 img optimize ./assets -o ../optimized --recursive --dry-run --summary-json
-img inspect ./photo.jpg ./logo.png --json
+img inspect ./photo.jpg ./assets --recursive --json
 img completions bash
 img upgrade
 ```
@@ -57,10 +57,10 @@ img upgrade
 
 ## Safety & Automation
 
-- **Non-destructive by default**: Originals stay untouched unless `--move` is passed, and existing outputs are skipped unless `--overwrite` is set.
+- **Non-destructive by default**: Originals stay untouched unless `--move` is passed, and existing outputs are skipped, with the reason shown, unless `--overwrite` is set.
 - **Pre-flight checks**: Rejects overlapping source/output/archive trees and filename collisions before writing, ignores symlinks, and stages writes atomically.
-- **No accidental upscaling**: Images and `--sizes` variants never enlarge beyond their auto-oriented source dimensions unless `--upscale` is set.
-- **Structured output**: `--json` emits a per-output array (including byte sizes and savings), `--summary-json` wraps results with aggregate totals, and `--json-schema` prints the schema.
+- **No accidental upscaling**: Images and `--sizes` variants never enlarge beyond their auto-oriented source dimensions unless `--upscale` is set. If that makes an output smaller than you asked for, the report says so.
+- **Structured output**: `--json` emits a per-output array (including byte sizes and savings), `--summary-json` wraps results with aggregate totals (each source counted once, even with `--sizes`), and `--json-schema` prints the schema.
 - **Concurrency**: Defaults to 75% of available CPU cores (minimum 1); override with `--concurrency`.
 
 ## Performance
@@ -97,6 +97,7 @@ Run `img optimize --help` or `img inspect --help` for the complete list of flags
 | `--recursive`, `--exclude`                 | `false`, None               | Recurse into subdirectories; exclude source-relative prefixes (repeatable).                              |
 | `--move`, `--overwrite`, `--only-smaller`  | None, `false`, `false`      | Archive originals after success, replace existing outputs, or skip larger outputs.                       |
 | `--dry-run`, `--json`, `--summary-json`    | `false`                     | Preview without writing, or emit structured JSON reports.                                                |
+| `--verbose`                                | `false`                     | Print absolute paths instead of paths relative to the current directory. JSON paths are always absolute. |
 
 ## Changelog
 

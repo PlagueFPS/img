@@ -235,15 +235,17 @@ pub fn plan(config: &OptimizeConfig) -> Result<Vec<Job>, CoreError> {
                 &mut jobs,
             );
         } else {
-            walk_dir(
-                &source,
-                &base,
-                &output,
-                archive.as_deref(),
-                config,
-                &sizes,
-                &mut jobs,
-            )?;
+            for file in find_images(&source, config.recursive, &config.exclude)? {
+                add_jobs_for_file(
+                    &file,
+                    &base,
+                    &output,
+                    archive.as_deref(),
+                    config.format.as_str(),
+                    &sizes,
+                    &mut jobs,
+                );
+            }
         }
     }
 
@@ -281,14 +283,24 @@ fn add_jobs_for_file(
     }
 }
 
+/// Lists the supported images in `directory`, in name order. Symlinks are ignored, and
+/// `exclude` holds path prefixes relative to `directory`.
+pub fn find_images(
+    directory: &Path,
+    recursive: bool,
+    exclude: &[String],
+) -> Result<Vec<PathBuf>, CoreError> {
+    let mut files = Vec::new();
+    walk_dir(directory, directory, recursive, exclude, &mut files)?;
+    Ok(files)
+}
+
 fn walk_dir(
     directory: &Path,
     base: &Path,
-    output_root: &Path,
-    archive_root: Option<&Path>,
-    config: &OptimizeConfig,
-    sizes: &[u32],
-    jobs: &mut Vec<Job>,
+    recursive: bool,
+    exclude: &[String],
+    files: &mut Vec<PathBuf>,
 ) -> Result<(), CoreError> {
     let mut names: Vec<OsString> = Vec::new();
     for entry in fs::read_dir(directory).map_err(|e| CoreError::io(directory, e))? {
@@ -300,7 +312,7 @@ fn walk_dir(
     for name in names {
         let file = directory.join(&name);
         let rel_slash = normalized_relative_slash(base, &file);
-        if is_excluded(&rel_slash, &config.exclude) {
+        if is_excluded(&rel_slash, exclude) {
             continue;
         }
 
@@ -309,18 +321,10 @@ fn walk_dir(
         if ft.is_symlink() {
             continue;
         }
-        if ft.is_dir() && config.recursive {
-            walk_dir(&file, base, output_root, archive_root, config, sizes, jobs)?;
+        if ft.is_dir() && recursive {
+            walk_dir(&file, base, recursive, exclude, files)?;
         } else if ft.is_file() && is_supported_extension(&file) {
-            add_jobs_for_file(
-                &file,
-                base,
-                output_root,
-                archive_root,
-                config.format.as_str(),
-                sizes,
-                jobs,
-            );
+            files.push(file);
         }
     }
 
