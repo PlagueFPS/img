@@ -9,17 +9,17 @@ This skill model-checks the parallel job execution, atomic output staging, and `
 
 ## Coverage Record
 
-- **Sync commit:** `35f934c433ab0b58262361f31e9e767922ae836d`
+- **Sync commit:** `9705538c21995892a7281d068e201367ab1ea7b2`
 - **Covered file:** `crates/img-core/src/executor.rs`
-  - `execute` (lines 22–113): Rayon worker pool phase, barrier, and `--move` eligibility (`primary_optimized`, `all_ok_or_oversized`)
-  - `run_single_job` (lines 126–239): early existing-output skip, `validate_input`, `dry_run` short-circuit, `encode`, `--only-smaller` skip, and `write_atomic`
-  - `write_atomic` (lines 241–257): staging via `NamedTempFile` and `persist` vs `persist_noclobber`
-  - `relocate_source` (lines 269–347): archive staging, `persist_noclobber(archive)`, and post-archive `fs::remove_file(source)`
+  - `execute` (lines 22–112): Rayon worker pool phase, barrier, and `--move` eligibility (`primary_optimized`, `all_ok_or_oversized`)
+  - `run_single_job` (lines 134–247): early existing-output skip, `validate_input`, `dry_run` short-circuit, `encode`, `--only-smaller` skip, and `write_atomic`
+  - `write_atomic` (lines 274–294): staging via `staging_file` (lines 252–272) and `persist` vs `persist_noclobber`
+  - `relocate_source` (lines 296–380): archive staging, `persist_noclobber(archive)`, and post-archive `fs::remove_file(source)`
 
 Check whether a change touches covered code before deciding if a re-check or model update is needed:
 
 ```sh
-git diff 35f934c433ab0b58262361f31e9e767922ae836d..HEAD -- crates/img-core/src/executor.rs
+git diff 9705538c21995892a7281d068e201367ab1ea7b2..HEAD -- crates/img-core/src/executor.rs
 ```
 
 Move the sync commit above forward **only** after confirming the TLA+ spec accurately describes `crates/img-core/src/executor.rs` at the new commit and the check passes.
