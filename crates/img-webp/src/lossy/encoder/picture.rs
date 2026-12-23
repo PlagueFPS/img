@@ -5,6 +5,7 @@ use img_highway::webp::{self, Block, GammaTable, LinearColors, Macroblock};
 use crate::array::At;
 use crate::error::Result;
 use crate::slice::{self, InBounds, known};
+use crate::threads::Threads;
 use crate::vec;
 
 type Rgba = [u8; 4];
@@ -13,68 +14,76 @@ type Row = [Rgba; 16];
 pub(super) struct Picture {
     /// In macroblocks.
     pub(super) width: usize,
-    /// By row. Those that reach beyond the image repeat its last column and row.
-    pub(super) macroblocks: Vec<Macroblock>,
+    /// Those that reach beyond the image repeat its last column and row.
+    pub(super) rows: Vec<Vec<Macroblock>>,
 }
 
 impl Picture {
     // https://github.com/webmproject/libwebp/blob/4fa21912338357f89e4fd51cf2368325b59e9bd9/src/enc/picture_csp_enc.c#L477
     #[inline(never)]
-    pub(super) fn new(rgba: &[Rgba], width: usize, height: usize, has_alpha: bool) -> Result<Self> {
+    pub(super) fn new(
+        rgba: &[Rgba],
+        width: usize,
+        height: usize,
+        has_alpha: bool,
+        threads: Threads,
+    ) -> Result<Self> {
         let width = width.max(1);
-        let width_in_macroblocks = width.div_ceil(16);
-        let mut macroblocks = vec::with_room(width_in_macroblocks * height.div_ceil(16))?;
-        let mut padded = [[[0; 4]; 16]; 16];
-        let mut colors = LinearColors::default();
-        let mut converted = Macroblock::default();
-        for band in rgba.chunks(width * 16) {
-            let rows = band.len() / width;
-            let mut runs = [None; 2];
-            for x in (0..width).step_by(16) {
-                let columns = (width - x).min(16);
-                let is_whole = (columns, rows) == (16, 16);
-                let (mut from, mut stride) = (band.part(x..), width);
-                if !is_whole {
-                    pad(from, width, columns, rows, &mut padded);
-                    (from, stride) = (padded.as_flattened(), 16);
-                }
-                let mut from = from.chunks(stride);
-                let mut pixels = [&[[0; 4]; 16]; 16];
-                for to in &mut pixels {
-                    *to = known(from.next().and_then(<[_]>::first_chunk)).unwrap_or(to);
-                }
-                let is_translucent = has_alpha && !is_opaque(&pixels);
-                if !repeats_left(band, width, x) {
-                    if is_translucent {
-                        average(&pixels, &mut colors, weighted_sums);
-                    } else {
-                        average(&pixels, &mut colors, sums);
-                    }
-                    webp::convert(&pixels, &colors, &LINEAR_TO_GAMMA, &mut converted);
-                }
-                let samples = macroblocks.push_mut(converted);
-                if is_translucent {
-                    flatten_transparent(samples, &pixels, columns, rows, &mut runs);
-                } else {
-                    runs = [None; 2];
-                }
-                if !is_whole {
-                    repeat_edges(&mut samples.luma, columns, rows);
-                    for plane in samples.chroma.as_chunks_mut::<4>().0 {
-                        repeat_edges(plane, columns.div_ceil(2), rows.div_ceil(2));
-                    }
-                }
-            }
-        }
+        let rows = threads.map(height.div_ceil(16), |y| {
+            let (_, band) = rgba.split_at_checked(y * width * 16).unwrap_or_default();
+            convert_row(band.get(..width * 16).unwrap_or(band), width, has_alpha)
+        })?;
         Ok(Self {
-            width: width_in_macroblocks,
-            macroblocks,
+            width: width.div_ceil(16),
+            rows,
         })
     }
+}
 
-    pub(super) fn rows(&self) -> impl Iterator<Item = &[Macroblock]> {
-        self.macroblocks.chunks(self.width.max(1))
+/// `band` is up to 16 rows of pixels.
+fn convert_row(band: &[Rgba], width: usize, has_alpha: bool) -> Result<Vec<Macroblock>> {
+    let mut macroblocks = vec::with_room(width.div_ceil(16))?;
+    let mut padded = [[[0; 4]; 16]; 16];
+    let mut colors = LinearColors::default();
+    let mut converted = Macroblock::default();
+    let rows = band.len() / width;
+    let mut runs = [None; 2];
+    for x in (0..width).step_by(16) {
+        let columns = (width - x).min(16);
+        let is_whole = (columns, rows) == (16, 16);
+        let (mut from, mut stride) = (band.part(x..), width);
+        if !is_whole {
+            pad(from, width, columns, rows, &mut padded);
+            (from, stride) = (padded.as_flattened(), 16);
+        }
+        let mut from = from.chunks(stride);
+        let mut pixels = [&[[0; 4]; 16]; 16];
+        for to in &mut pixels {
+            *to = known(from.next().and_then(<[_]>::first_chunk)).unwrap_or(to);
+        }
+        let is_translucent = has_alpha && !is_opaque(&pixels);
+        if !repeats_left(band, width, x) {
+            if is_translucent {
+                average(&pixels, &mut colors, weighted_sums);
+            } else {
+                average(&pixels, &mut colors, sums);
+            }
+            webp::convert(&pixels, &colors, &LINEAR_TO_GAMMA, &mut converted);
+        }
+        let samples = macroblocks.push_mut(converted);
+        if is_translucent {
+            flatten_transparent(samples, &pixels, columns, rows, &mut runs);
+        } else {
+            runs = [None; 2];
+        }
+        if !is_whole {
+            repeat_edges(&mut samples.luma, columns, rows);
+            for plane in samples.chroma.as_chunks_mut::<4>().0 {
+                repeat_edges(plane, columns.div_ceil(2), rows.div_ceil(2));
+            }
+        }
     }
+    Ok(macroblocks)
 }
 
 /// Whether the 16 columns from `x` on are the same as those before them.

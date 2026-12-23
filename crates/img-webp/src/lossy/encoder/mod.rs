@@ -10,22 +10,21 @@ mod header;
 mod luma;
 mod memo;
 mod picture;
+mod rows;
 mod segments;
 mod tokens;
-
-use img_highway::webp::Scratch;
 
 use self::bool_writer::BoolWriter;
 use self::cost::Costs;
 use self::header::Modes;
-use self::memo::Memo;
 use self::picture::Picture;
+use self::rows::{Bottoms, Neighbors, Stretch};
 use self::segments::{Coding, Segments};
 use self::tokens::Tokens;
-use super::{BlockType, CoefficientProbabilities, FRAME_HEADER_LEN, SEGMENTS};
-use crate::array::At;
+use super::{CoefficientProbabilities, FRAME_HEADER_LEN, SEGMENTS};
 use crate::error::{Error, Result};
 use crate::slice::InBounds;
+use crate::threads::Threads;
 use crate::vec;
 
 // https://github.com/webmproject/libwebp/blob/4fa21912338357f89e4fd51cf2368325b59e9bd9/src/enc/frame_enc.c#L37
@@ -41,9 +40,10 @@ pub(crate) fn encode(
     height: usize,
     has_alpha: bool,
     quality: u8,
+    threads: Threads,
 ) -> Result<Vec<u8>> {
-    let picture = Picture::new(rgba, width, height, has_alpha)?;
-    let mut segments = Segments::new(analysis::analyze(&picture)?, quality);
+    let picture = Picture::new(rgba, width, height, has_alpha, threads)?;
+    let mut segments = Segments::new(analysis::analyze(&picture, threads)?, quality);
     let mut costs = Costs::new()?;
     // https://github.com/webmproject/libwebp/blob/4fa21912338357f89e4fd51cf2368325b59e9bd9/src/enc/webp_enc.c#L108
     let mut max_subblock_modes_cost = 256 * 16 * 16;
@@ -51,12 +51,12 @@ pub(crate) fn encode(
         segments.start_pass();
         let codings = segments.codings(max_subblock_modes_cost)?;
         let mut pass = Pass {
-            tokens: Tokens::new(segments.map.len())?,
+            tokens: Tokens::new()?,
             modes: vec::with_room(segments.map.len())?,
             modes_cost: segments.map_cost,
             max_edges: [0; SEGMENTS],
         };
-        pass.run(&picture, &segments.map, &codings, &mut costs)?;
+        pass.run(&picture, &segments.map, &codings, &mut costs, threads)?;
         let can_cut_down = max_subblock_modes_cost > 0;
         if !can_cut_down || pass.modes_cost <= MAX_MODES_COST {
             let probabilities = pass.tokens.probabilities();
@@ -88,79 +88,39 @@ impl Pass {
         map: &[u8],
         codings: &[Coding; SEGMENTS],
         costs: &mut Costs,
+        threads: Threads,
     ) -> Result<()> {
-        let [scratch] = &mut *vec::default_array::<Scratch, 1>()?;
-        let mut memos = vec::default_array::<(Memo<_, _, _>, Memo<_, _, _>), SEGMENTS>()?;
-        let outside = (luma::Neighbor::default(), chroma::Neighbor::default());
-        let mut row_above = vec::filled(outside, picture.width)?;
+        let bottoms = Bottoms::new(map.len())?;
+        let mut left = Neighbors::default();
         let refresh_interval = (map.len() / 8).max(96);
-        let mut until_refresh = refresh_interval;
-        for (row, map) in picture.rows().zip(map.chunks(picture.width.max(1))) {
-            let (mut left, mut above_left) = (outside, (None, None));
-            let (mut macroblocks, mut aboves) = (row.iter().zip(map), row_above.as_mut_slice());
-            while let Some(above) = aboves.split_off_first_mut()
-                && let Some((samples, &segment)) = macroblocks.next()
-            {
-                if until_refresh == 0 {
-                    costs.update(&self.tokens.probabilities());
-                    for (luma, chroma) in memos.iter_mut() {
-                        luma.forget();
-                        chroma.forget();
-                    }
-                    until_refresh = refresh_interval;
-                } else {
-                    until_refresh -= 1;
+        let mut range = 0..refresh_interval.min(map.len());
+        while !range.is_empty() {
+            let end = range.end;
+            let stretch = Stretch {
+                picture,
+                map,
+                codings,
+                costs: &costs.levels,
+                bottoms: &bottoms,
+                range,
+                left,
+            };
+            for row in stretch.run(threads)? {
+                self.tokens.append(row.tokens)?;
+                self.modes.extend(row.modes);
+                self.modes_cost += row.modes_cost;
+                for (max, edge) in self.max_edges.iter_mut().zip(row.max_edges) {
+                    *max = edge.max(*max);
                 }
-                let above_right = aboves.first().and_then(|it| it.0.samples);
-                let coding = codings.at(segment.into());
-                let (luma, chroma) = memos.at_mut(segment.into());
-                let costs = &*costs.levels;
-                let around = luma::Around {
-                    above: above.0,
-                    left: left.0,
-                    above_left: above_left.0,
-                    above_right,
-                };
-                let luma = luma.get(&samples.luma, &around, |out| {
-                    luma::choose(samples, &around, coding, costs, scratch, out);
-                });
-                let around = chroma::Around {
-                    above: above.1,
-                    left: left.1,
-                    above_left: above_left.1,
-                };
-                let chroma = chroma.get(&samples.chroma, &around, |out| {
-                    chroma::choose(samples, &around, coding, costs, &mut scratch.chroma, out);
-                });
-                above_left = (above.0.samples, above.1.samples);
-                *above = (luma.bottom, chroma.bottom);
-                left = (luma.right, chroma.right);
-                self.record(luma, chroma, segment)?;
+                left = row.right;
+            }
+            // The one for which the costs are refreshed does not count.
+            range = end..(end + refresh_interval + 1).min(map.len());
+            if !range.is_empty() {
+                costs.update(&self.tokens.probabilities());
             }
         }
         Ok(())
-    }
-
-    fn record(&mut self, luma: &luma::Choice, chroma: &chroma::Choice, segment: u8) -> Result<()> {
-        self.modes.push(Modes {
-            luma: luma.mode,
-            chroma: chroma.mode,
-        });
-        self.modes_cost += (luma.mode_cost + chroma.mode_cost) as u64;
-        let max_edge = self.max_edges.at_mut(segment.into());
-        *max_edge = luma.edge.max(*max_edge);
-        match luma.mode {
-            luma::Mode::Whole(_) => {
-                let y2 = core::slice::from_ref(&luma.y2);
-                self.tokens.record(BlockType::Y2, y2)?;
-                self.tokens
-                    .record(BlockType::LumaWithoutDc, &luma.residuals)?;
-            }
-            luma::Mode::Subblocks(_) => {
-                self.tokens.record(BlockType::LumaWithDc, &luma.residuals)?;
-            }
-        }
-        self.tokens.record(BlockType::Chroma, &chroma.residuals)
     }
 
     fn has_subblock_modes(&self) -> bool {
@@ -192,6 +152,7 @@ impl Pass {
 mod tests {
     use super::*;
     use crate::lossy::{MacroblockMode, SubblockMode};
+    use crate::slice;
 
     #[test]
     fn one_macroblock_is_enough_to_have_subblock_modes() -> Result<()> {
@@ -205,12 +166,68 @@ mod tests {
             ([subblocks; 2], true),
         ] {
             let pass = Pass {
-                tokens: Tokens::new(0)?,
+                tokens: Tokens::new()?,
                 modes: lumas.map(|luma| Modes { luma, chroma }).into(),
                 modes_cost: 0,
                 max_edges: [0; SEGMENTS],
             };
             assert_eq!(pass.has_subblock_modes(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_number_of_threads_does_not_change_the_output() -> Result<()> {
+        let (width, height) = (400, 290);
+        let rgba: Vec<[u8; 4]> = (0..width * height)
+            .map(|i| {
+                [
+                    i as u8 ^ (i >> 9) as u8,
+                    (i >> 3) as u8,
+                    (i >> 7) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        let one = encode(&rgba, width, height, false, 80, Threads(1))?;
+        for threads in [2, 5, 32].map(Threads) {
+            assert!(one == encode(&rgba, width, height, false, 80, threads)?);
+        }
+        Ok(())
+    }
+
+    /// Nothing may wait forever for a row that ended early.
+    #[test]
+    fn a_missing_macroblock_is_an_error_on_any_number_of_threads() -> Result<()> {
+        let (width, height) = (160, 160);
+        let rgba: Vec<[u8; 4]> = (0..width * height)
+            .map(|i| [i as u8, (i >> 3) as u8, (i >> 7) as u8, 255])
+            .collect();
+        for threads in [1, 2, 8].map(Threads) {
+            for missing in [0, 4, 9] {
+                let mut picture = Picture::new(&rgba, width, height, false, threads)?;
+                let segments = Segments::new(analysis::analyze(&picture, threads)?, 80);
+                for row in picture.rows.iter_mut().skip(missing).take(1) {
+                    row.truncate(5);
+                }
+                let result = slice::checked(|| {
+                    let mut pass = Pass {
+                        tokens: Tokens::new()?,
+                        modes: Vec::new(),
+                        modes_cost: 0,
+                        max_edges: [0; SEGMENTS],
+                    };
+                    let codings = segments.codings(0)?;
+                    pass.run(
+                        &picture,
+                        &segments.map,
+                        &codings,
+                        &mut Costs::new()?,
+                        threads,
+                    )
+                });
+                assert_eq!(result, Err(Error::Internal));
+            }
         }
         Ok(())
     }

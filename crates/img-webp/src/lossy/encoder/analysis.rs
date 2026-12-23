@@ -8,6 +8,7 @@ use super::picture::Picture;
 use crate::array::At;
 use crate::error::Result;
 use crate::lossy::SEGMENTS;
+use crate::threads::Threads;
 use crate::vec;
 
 pub(super) struct Analysis {
@@ -20,29 +21,21 @@ pub(super) struct Analysis {
 
 // https://github.com/webmproject/libwebp/blob/4fa21912338357f89e4fd51cf2368325b59e9bd9/src/enc/analysis_enc.c#L426
 #[inline(never)]
-pub(super) fn analyze(picture: &Picture) -> Result<Analysis> {
-    let mut map = vec::with_room(picture.macroblocks.len())?;
+pub(super) fn analyze(picture: &Picture, threads: Threads) -> Result<Analysis> {
+    let rows = threads.map(picture.rows.len(), |y| {
+        let above = y.checked_sub(1).and_then(|above| picture.rows.get(above));
+        let row = picture.rows.get(y).map_or(&[][..], Vec::as_slice);
+        analyze_row(row, above.map_or(&[][..], Vec::as_slice))
+    })?;
+    let mut map = vec::with_room(picture.width * picture.rows.len())?;
     let mut histogram = [0; 256];
     let mut chroma_sum = 0;
-    let mut last = Memo::default();
-    let mut row_above: &[Macroblock] = &[];
-    for row in picture.rows() {
-        let (mut left, mut above_left) = ([None; 2], [None; 2]);
-        for (x, samples) in row.iter().enumerate() {
-            let above = row_above.get(x).map_or([None; 2], bottom);
-            let &[luma, chroma] = last.get(samples, &[above, left, above_left], |it| {
-                let luma = border::luma_edges(above[0], left[0], above_left[0]);
-                let chroma = border::chroma_edges(above[1], left[1], above_left[1]);
-                *it = webp::analyze(samples, &luma, &chroma).map(susceptibility);
-            });
-            let mixed = 255_u32.saturating_sub((3 * luma + chroma + 2) >> 2) as u8;
+    for (row, row_chroma_sum) in rows {
+        for &mixed in &row {
             *histogram.at_mut(mixed.into()) += 1;
-            map.push(mixed);
-            chroma_sum += u64::from(chroma);
-            left = right(samples);
-            above_left = above;
         }
-        row_above = row;
+        map.extend_from_slice(&row);
+        chroma_sum += row_chroma_sum;
     }
     let (centers, nearest, average) = cluster(&histogram);
     for entry in &mut map {
@@ -57,6 +50,27 @@ pub(super) fn analyze(picture: &Picture) -> Result<Analysis> {
             .map(|it| (255 * (it - average) / range).clamp(-127, 127) as i8),
         filter_susceptibilities: centers.map(|it| (255 * (it - min) / range) as u8),
     })
+}
+
+/// How well each macroblock takes being quantized, and the sum of that for chroma alone.
+fn analyze_row(row: &[Macroblock], row_above: &[Macroblock]) -> Result<(Vec<u8>, u64)> {
+    let mut mixed = vec::with_room(row.len())?;
+    let mut chroma_sum = 0;
+    let mut last = Memo::default();
+    let (mut left, mut above_left) = ([None; 2], [None; 2]);
+    for (x, samples) in row.iter().enumerate() {
+        let above = row_above.get(x).map_or([None; 2], bottom);
+        let &[luma, chroma] = last.get(samples, &[above, left, above_left], |it| {
+            let luma = border::luma_edges(above[0], left[0], above_left[0]);
+            let chroma = border::chroma_edges(above[1], left[1], above_left[1]);
+            *it = webp::analyze(samples, &luma, &chroma).map(susceptibility);
+        });
+        mixed.push(255_u32.saturating_sub((3 * luma + chroma + 2) >> 2) as u8);
+        chroma_sum += u64::from(chroma);
+        left = right(samples);
+        above_left = above;
+    }
+    Ok((mixed, chroma_sum))
 }
 
 /// Of luma and of chroma.

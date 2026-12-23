@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use img_core::Parallelism;
+
 use crate::error::CodecError;
 
 pub const MAX_INPUT_PIXELS: u64 = 268_402_689;
@@ -233,6 +235,8 @@ pub struct EncodeOptions {
     pub palette: bool,
     pub progressive: bool,
     pub preserve_metadata: bool,
+    /// Does not change the output.
+    pub parallelism: Parallelism,
 }
 
 impl Default for EncodeOptions {
@@ -245,6 +249,7 @@ impl Default for EncodeOptions {
             palette: false,
             progressive: false,
             preserve_metadata: false,
+            parallelism: Parallelism::default(),
         }
     }
 }
@@ -257,6 +262,27 @@ pub struct EncodeInput<'a> {
     pub has_alpha: bool,
     pub metadata: &'a ImageMetadata,
     pub animation: Option<&'a AnimationData>,
+}
+
+impl EncodeInput<'_> {
+    /// For encoders that rely on `rgba` having all pixels of a still image, and no more.
+    pub(crate) fn check_size(&self, format: &'static str) -> Result<(), CodecError> {
+        let (width, height) = (self.width, self.height);
+        if width == 0 || height == 0 {
+            return Err(CodecError::InvalidDimensions { width, height });
+        }
+        let expected = u128::from(width) * u128::from(height) * 4;
+        if self.rgba.len() as u128 != expected {
+            return Err(CodecError::Encode {
+                format,
+                message: format!(
+                    "{width}x{height} takes {expected} bytes of RGBA, but there are {}",
+                    self.rgba.len()
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 pub fn check_pixel_limit(width: u32, height: u32, max_pixels: u64) -> Result<u64, CodecError> {

@@ -25,10 +25,11 @@ mod codec {
     pub(crate) mod lossless;
     pub(crate) mod lossy;
     pub(crate) mod slice;
+    pub(crate) mod threads;
     pub(crate) mod vec;
 }
 
-use codec::{alpha, array, lossless, lossy, slice, vec};
+use codec::{alpha, array, lossless, lossy, slice, threads, vec};
 
 mod decoder;
 mod encoder;
@@ -36,5 +37,5 @@ mod error;
 mod riff;
 
 pub use decoder::{DecodedWebp, DecodedWebpMetadata, WebpInfo, decode, probe};
-pub use encoder::{Compression, WebpMetadata, encode};
+pub use encoder::{Compression, WebpMetadata, encode, encode_with_threads};
 pub use error::{Error, Result};

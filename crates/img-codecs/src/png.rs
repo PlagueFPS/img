@@ -2,6 +2,7 @@ use std::io::Cursor;
 
 use crate::error::CodecError;
 use crate::metadata::{extract_png_metadata, inject_png_metadata};
+use crate::png_stream::{self, Layout};
 use crate::registry::FormatCodec;
 use crate::types::{
     DecodeOptions, DecodedImage, EncodeInput, EncodeOptions, InputFormat, ProbeInfo,
@@ -11,6 +12,8 @@ use crate::types::{
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PngCodec;
 
+const MAX_CHUNK_LEN: usize = 1 << 30;
+
 const fn map_png_compression(level: u8) -> png::Compression {
     match level {
         0 => png::Compression::NoCompression,
@@ -19,6 +22,55 @@ const fn map_png_compression(level: u8) -> png::Compression {
         6..=7 => png::Compression::Balanced,
         _ => png::Compression::High,
     }
+}
+
+/// The deflate level behind `map_png_compression`, unless a faster method than deflate does the job.
+const fn deflate_level(level: u8) -> Option<u32> {
+    match level {
+        0..=5 => None,
+        6..=7 => Some(6),
+        _ => Some(9),
+    }
+}
+
+/// Writes an image of `SAMPLES` bytes per pixel, whose first ones are those in `pixels`.
+fn write_pixels<const SAMPLES: usize, const STORED: usize>(
+    encoder: png::Encoder<'_, &mut Vec<u8>>,
+    pixels: &[[u8; STORED]],
+    (width, height): (u32, u32),
+    options: &EncodeOptions,
+) -> Result<(), CodecError> {
+    let to_error = |err: png::EncodingError| CodecError::Encode {
+        format: "png",
+        message: err.to_string(),
+    };
+    let copy = |from: &[[u8; STORED]], to: &mut [u8]| {
+        for (from, to) in from.iter().zip(to.as_chunks_mut::<SAMPLES>().0) {
+            to.copy_from_slice(&from[..SAMPLES]);
+        }
+    };
+
+    let mut writer = encoder.write_header().map_err(to_error)?;
+    if let Some(level) = deflate_level(options.compression) {
+        let width = width as usize;
+        let layout = Layout {
+            row_len: width * SAMPLES,
+            height: height as usize,
+            bytes_per_pixel: SAMPLES,
+        };
+        let read_row = |y: usize, to: &mut [u8]| copy(&pixels[y * width..(y + 1) * width], to);
+        let data = png_stream::compress(read_row, layout, level, options.parallelism)?;
+        for data in data.chunks(MAX_CHUNK_LEN) {
+            writer
+                .write_chunk(png::chunk::IDAT, data)
+                .map_err(to_error)?;
+        }
+    } else {
+        let mut samples = try_alloc_bytes(pixels.len() * SAMPLES)?;
+        copy(pixels, &mut samples);
+        writer.write_image_data(&samples).map_err(to_error)?;
+    }
+    writer.finish().map_err(to_error)
 }
 
 fn png_info_has_alpha(info: &png::Info<'_>) -> bool {
@@ -166,44 +218,23 @@ impl FormatCodec for PngCodec {
         image: &EncodeInput<'_>,
         options: &EncodeOptions,
     ) -> Result<Vec<u8>, CodecError> {
+        image.check_size("png")?;
         let mut out = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
             encoder.set_depth(png::BitDepth::Eight);
             encoder.set_compression(map_png_compression(options.compression));
 
+            let size = (image.width, image.height);
+            let pixels = image.rgba.as_chunks::<4>().0;
             if options.palette {
-                encode_paletted_png(encoder, image, options.quality)?;
+                encode_paletted_png(encoder, image, options)?;
             } else if image.has_alpha {
                 encoder.set_color(png::ColorType::Rgba);
-                let mut writer = encoder.write_header().map_err(|err| CodecError::Encode {
-                    format: "png",
-                    message: err.to_string(),
-                })?;
-                writer
-                    .write_image_data(image.rgba)
-                    .map_err(|err| CodecError::Encode {
-                        format: "png",
-                        message: err.to_string(),
-                    })?;
+                write_pixels::<4, 4>(encoder, pixels, size, options)?;
             } else {
                 encoder.set_color(png::ColorType::Rgb);
-                let mut rgb = Vec::with_capacity((image.rgba.len() / 4) * 3);
-                for px in image.rgba.as_chunks::<4>().0 {
-                    rgb.push(px[0]);
-                    rgb.push(px[1]);
-                    rgb.push(px[2]);
-                }
-                let mut writer = encoder.write_header().map_err(|err| CodecError::Encode {
-                    format: "png",
-                    message: err.to_string(),
-                })?;
-                writer
-                    .write_image_data(&rgb)
-                    .map_err(|err| CodecError::Encode {
-                        format: "png",
-                        message: err.to_string(),
-                    })?;
+                write_pixels::<3, 4>(encoder, pixels, size, options)?;
             }
         }
 
@@ -218,11 +249,12 @@ impl FormatCodec for PngCodec {
 fn encode_paletted_png(
     mut encoder: png::Encoder<'_, &mut Vec<u8>>,
     image: &EncodeInput<'_>,
-    quality: u8,
+    options: &EncodeOptions,
 ) -> Result<(), CodecError> {
     use quantette::deps::palette::Srgb;
     use quantette::{ImageRef, PaletteSize, Pipeline, QuantizeMethod};
 
+    let quality = options.quality;
     let has_transparent = image.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0);
     let max_colors: u16 = if has_transparent { 255 } else { 256 };
     // Map quality 1..=100 into 16..=max_colors (clamped so quality 80..=100 uses full palette).
@@ -321,15 +353,6 @@ fn encode_paletted_png(
         }
     }
 
-    let mut writer = encoder.write_header().map_err(|err| CodecError::Encode {
-        format: "png",
-        message: err.to_string(),
-    })?;
-    writer
-        .write_image_data(&indices)
-        .map_err(|err| CodecError::Encode {
-            format: "png",
-            message: err.to_string(),
-        })?;
-    Ok(())
+    let size = (image.width, image.height);
+    write_pixels::<1, 1>(encoder, indices.as_chunks::<1>().0, size, options)
 }

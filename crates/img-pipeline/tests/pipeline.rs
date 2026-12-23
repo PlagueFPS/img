@@ -1,11 +1,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use img_codecs::png::PngCodec;
 use img_codecs::{
-    AnimationData, CodecRegistry, DecodeOptions, EncodeInput, EncodeOptions, Frame, ImageMetadata,
+    AnimationData, CodecError, CodecRegistry, DecodeOptions, DecodedImage, EncodeInput,
+    EncodeOptions, FormatCodec, Frame, ImageMetadata, InputFormat, ProbeInfo,
 };
 use img_core::{
-    FitMode, ImageProcessor, Job, JobError, OptimizeConfig, OutputFormat, Position, ResizeSpec,
+    FitMode, ImageProcessor, Job, JobError, OptimizeConfig, OutputFormat, Parallelism, Position,
+    ResizeSpec,
 };
 use img_pipeline::{PipelineProcessor, parse_color};
 use tempfile::TempDir;
@@ -507,4 +512,204 @@ fn notice_explains_only_outputs_limited_by_missing_upscale() {
     assert_eq!(notice(80, 0, FitMode::Inside, false), None);
     assert_eq!(notice(40, 0, FitMode::Inside, false), None);
     assert_eq!(notice(200, 20, FitMode::Inside, false), None);
+}
+
+#[test]
+fn encoding_all_sizes_at_once_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (width, height) = (300, 200);
+    let mut rgba = solid_rgba(width, height, [10, 20, 30, 255]);
+    for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[0] = (index % 251) as u8;
+        px[1] = (index / 300) as u8;
+        px[3] = if index % 300 < 90 { 100 } else { 255 };
+    }
+    let rotated = ImageMetadata {
+        exif: Some(sample_exif_orientation(6)),
+        ..ImageMetadata::default()
+    };
+    let png = write_png(dir.path(), "rotated.png", width, height, &rgba, &rotated);
+    let svg = dir.path().join("drawing.svg");
+    fs::write(
+        &svg,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><circle cx="150" cy="100" r="90" fill="#c40"/></svg>"##,
+    )
+    .unwrap();
+
+    let processor = PipelineProcessor::new();
+    for source in [png, svg, repo_fixture("test2.png")] {
+        for (format, metadata, flatten) in [
+            (OutputFormat::Webp, false, false),
+            (OutputFormat::Png, true, false),
+            (OutputFormat::Jpeg, true, false),
+            (OutputFormat::Tiff, false, true),
+        ] {
+            let mut config = OptimizeConfig::new(vec![source.clone()], dir.path().join("out"));
+            config.format = format;
+            config.metadata = metadata;
+            config.flatten = flatten;
+            let mut jobs = Vec::new();
+            for resize in [
+                ResizeSpec::Configured,
+                ResizeSpec::Width { width: 64 },
+                ResizeSpec::Width { width: 120 },
+            ] {
+                jobs.push(Job {
+                    source: source.clone(),
+                    output: dir.path().join("out/unused"),
+                    archive: None,
+                    resize,
+                });
+            }
+            let infos: Vec<_> = jobs
+                .iter()
+                .map(|job| processor.validate_input(job, &config).unwrap())
+                .collect();
+            let pairs: Vec<_> = jobs.iter().zip(&infos).collect();
+            let expected: Vec<_> = pairs
+                .iter()
+                .map(|(job, info)| processor.encode(job, &config, info).unwrap())
+                .collect();
+            for parallelism in [Parallelism::AcrossImages, Parallelism::WithinImage] {
+                let encoded = Mutex::new(vec![Vec::new(); jobs.len()]);
+                processor.encode_all(&pairs, &config, parallelism, &|index, result| {
+                    encoded.lock().unwrap()[index] = result.unwrap();
+                });
+                assert!(
+                    encoded.into_inner().unwrap() == expected,
+                    "{format} from {} {parallelism:?}",
+                    source.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn damaged_frames_are_reported_alike_by_a_dry_run_and_a_real_one() {
+    let dir = TempDir::new().unwrap();
+    let frame = |seed: u32| Frame {
+        width: 64,
+        height: 64,
+        rgba: (0..64 * 64 * 4_u32)
+            .map(|i| {
+                if i % 4 == 3 {
+                    255
+                } else {
+                    (i * i % seed) as u8
+                }
+            })
+            .collect(),
+        delay_ms: 100,
+    };
+    let animation = AnimationData {
+        frames: vec![frame(199), frame(193)],
+        loop_count: 0,
+    };
+    let encode = |animation| {
+        let input = EncodeInput {
+            width: 64,
+            height: 64,
+            rgba: &frame(199).rgba,
+            has_alpha: false,
+            metadata: &ImageMetadata::default(),
+            animation,
+        };
+        CodecRegistry::new()
+            .encode(OutputFormat::Gif, &input, &EncodeOptions::default())
+            .unwrap()
+    };
+
+    let processor = PipelineProcessor::new();
+    for (name, mut gif) in [
+        ("still", encode(None)),
+        ("moving", encode(Some(&animation))),
+    ] {
+        // Ends the data of the last frame early, then the file as usual.
+        let block = gif
+            .windows(2)
+            .rposition(|two| two[0] == 0xFF && two[1] != 0xFF)
+            .unwrap();
+        gif.truncate(block);
+        gif.extend_from_slice(&[0x00, 0x3B]);
+        let source = dir.path().join(format!("{name}.gif"));
+        fs::write(&source, gif).unwrap();
+        assert!(processor.inspect(&source).is_err());
+
+        for format in [OutputFormat::Gif, OutputFormat::Webp] {
+            for resize in [ResizeSpec::Configured, ResizeSpec::Width { width: 5000 }] {
+                let job = Job {
+                    source: source.clone(),
+                    output: dir.path().join("out/unused"),
+                    archive: None,
+                    resize,
+                };
+                let mut config = OptimizeConfig::new(vec![source.clone()], dir.path().join("out"));
+                config.format = format;
+                config.dry_run = true;
+                let Err(JobError::Failed(planned)) = processor.validate_input(&job, &config) else {
+                    panic!("the dry run accepted {name} as {format}");
+                };
+                assert!(planned.starts_with("Cannot read "), "{planned}");
+
+                config.dry_run = false;
+                let real = processor
+                    .validate_input(&job, &config)
+                    .and_then(|info| processor.encode(&job, &config, &info));
+                let Err(JobError::Failed(real)) = real else {
+                    panic!("the real run took {name} as {format} for something else");
+                };
+                assert_eq!(real, planned);
+            }
+        }
+    }
+}
+
+/// Counts how often a source is probed, and changes nothing.
+struct CountingCodec {
+    codec: Arc<dyn FormatCodec>,
+    probes: Arc<AtomicUsize>,
+}
+
+impl FormatCodec for CountingCodec {
+    fn probe(&self, bytes: &[u8], options: &DecodeOptions) -> Result<ProbeInfo, CodecError> {
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        self.codec.probe(bytes, options)
+    }
+
+    fn decode(&self, bytes: &[u8], options: &DecodeOptions) -> Result<DecodedImage, CodecError> {
+        self.codec.decode(bytes, options)
+    }
+
+    fn encode(
+        &self,
+        image: &EncodeInput<'_>,
+        options: &EncodeOptions,
+    ) -> Result<Vec<u8>, CodecError> {
+        self.codec.encode(image, options)
+    }
+}
+
+#[test]
+fn an_oversized_variant_is_probed_only_once() {
+    let dir = TempDir::new().unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let codec = CountingCodec {
+        codec: Arc::new(PngCodec),
+        probes: Arc::clone(&probes),
+    };
+    let registry = CodecRegistry::new().with_codec(InputFormat::Png, Arc::new(codec));
+    let processor = PipelineProcessor::with_registry(registry);
+
+    let source = repo_fixture("test2.png");
+    let job = Job {
+        source: source.clone(),
+        output: dir.path().join("unused"),
+        archive: None,
+        resize: ResizeSpec::Width { width: 5000 },
+    };
+    let config = OptimizeConfig::new(vec![source], dir.path().join("out"));
+    let result = processor.validate_input(&job, &config);
+    assert!(matches!(result, Err(JobError::OversizedVariant(_))));
+    assert_eq!(probes.load(Ordering::Relaxed), 1);
 }

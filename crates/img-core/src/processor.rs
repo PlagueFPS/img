@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::error::{CoreError, JobError};
+use crate::parallel::Parallelism;
 use crate::types::{InputInfo, InspectResult, Job, OptimizeConfig};
 
 pub trait ImageProcessor: Send + Sync {
@@ -12,6 +13,22 @@ pub trait ImageProcessor: Send + Sync {
         config: &OptimizeConfig,
         input: &InputInfo,
     ) -> Result<Vec<u8>, JobError>;
+
+    /// Encodes `jobs`, which all have the same source, and passes each result to `done` with the
+    /// position of its job as soon as it is there. Implement this to read the source only once.
+    fn encode_all(
+        &self,
+        jobs: &[(&Job, &InputInfo)],
+        config: &OptimizeConfig,
+        parallelism: Parallelism,
+        done: &(dyn Fn(usize, Result<Vec<u8>, JobError>) + Sync),
+    ) {
+        let _ = parallelism;
+        for (index, (job, input)) in jobs.iter().enumerate() {
+            done(index, self.encode(job, config, input));
+        }
+    }
+
     fn inspect(&self, path: &Path) -> Result<InspectResult, CoreError>;
 }
 

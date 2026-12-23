@@ -5,7 +5,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::error::CodecError;
-use crate::metadata::{extract_jpeg_metadata, inject_jpeg_metadata};
+use crate::metadata::{extract_jpeg_metadata, has_whole_jpeg_header, inject_jpeg_metadata};
 use crate::registry::FormatCodec;
 use crate::types::{
     DecodeOptions, DecodedImage, EncodeInput, EncodeOptions, InputFormat, ProbeInfo,
@@ -65,6 +65,13 @@ impl FormatCodec for JpegCodec {
             has_icc: metadata.has_icc(),
             has_xmp: metadata.has_xmp(),
         })
+    }
+
+    fn probe_head(&self, head: &[u8], options: &DecodeOptions) -> Option<ProbeInfo> {
+        // An error may be due to the missing rest, so the whole file has to confirm it.
+        has_whole_jpeg_header(head)
+            .then(|| self.probe(head, options).ok())
+            .flatten()
     }
 
     fn decode(&self, bytes: &[u8], options: &DecodeOptions) -> Result<DecodedImage, CodecError> {

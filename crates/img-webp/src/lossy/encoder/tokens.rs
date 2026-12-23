@@ -203,38 +203,32 @@ fn put_block(room: &mut [Token; ROOM], block_type: BlockType, residual: &Residua
     len + usize::from(end < 16)
 }
 
-pub(super) struct Tokens {
-    full_pages: Vec<Vec<Token>>,
+/// The tokens of some macroblocks in a row.
+pub(super) struct Pages {
+    full: Vec<Vec<Token>>,
     page: Vec<Token>,
     page_len: usize,
     /// How much of `page` is in use.
     len: usize,
-    /// How much of it is in `statistics`.
-    counted: usize,
-    /// For each node, how often it was visited in the upper half and how often with a 1 in the lower.
-    statistics: Box<[u32; 2048]>,
 }
 
-impl Tokens {
-    pub(super) fn new(macroblocks: usize) -> Result<Self> {
-        Ok(Self {
-            full_pages: Vec::new(),
+impl Pages {
+    pub(super) fn new(macroblocks: usize) -> Self {
+        Self {
+            full: Vec::new(),
             page: Vec::new(),
             page_len: (macroblocks * 64).clamp(1 << 11, 1 << 15),
             len: 0,
-            counted: 0,
-            statistics: vec::array(0)?,
-        })
+        }
     }
 
     #[cold]
     fn turn_page(&mut self) -> Result<()> {
-        self.count();
-        self.full_pages.try_reserve(1)?;
+        self.full.try_reserve(1)?;
         let mut full = core::mem::replace(&mut self.page, vec::filled(0, self.page_len)?);
         full.truncate(self.len);
-        self.full_pages.push(full);
-        (self.len, self.counted) = (0, 0);
+        self.full.push(full);
+        self.len = 0;
         Ok(())
     }
 
@@ -249,9 +243,37 @@ impl Tokens {
         }
         Ok(())
     }
+}
 
-    fn count(&mut self) {
-        for &token in self.page.part(self.counted..self.len) {
+/// The tokens of a picture.
+pub(super) struct Tokens {
+    pages: Vec<Vec<Token>>,
+    /// For each node, how often it was visited in the upper half and how often with a 1 in the lower.
+    statistics: Box<[u32; 2048]>,
+}
+
+impl Tokens {
+    pub(super) fn new() -> Result<Self> {
+        Ok(Self {
+            pages: Vec::new(),
+            statistics: vec::array(0)?,
+        })
+    }
+
+    /// The statistics depend on the order, once there are too many tokens to count them all.
+    pub(super) fn append(&mut self, pages: Pages) -> Result<()> {
+        let mut last = pages.page;
+        last.truncate(pages.len);
+        self.pages.try_reserve(pages.full.len() + 1)?;
+        for page in pages.full.into_iter().chain([last]) {
+            self.count(&page);
+            self.pages.push(page);
+        }
+        Ok(())
+    }
+
+    fn count(&mut self, tokens: &[Token]) {
+        for &token in tokens {
             let counts = self.statistics.at_mut(usize::from(token >> 1));
             if *counts >= 0xfffe_0000 {
                 cold_path();
@@ -259,13 +281,11 @@ impl Tokens {
             }
             *counts += 0x1_0000 + u32::from(token & 1);
         }
-        self.counted = self.len;
     }
 
     /// The probabilities that suit the tokens so far, where they are worth storing.
     // https://github.com/webmproject/libwebp/blob/4fa21912338357f89e4fd51cf2368325b59e9bd9/src/enc/frame_enc.c#L151
-    pub(super) fn probabilities(&mut self) -> CoefficientProbabilities {
-        self.count();
+    pub(super) fn probabilities(&self) -> CoefficientProbabilities {
         let mut probabilities = DEFAULT_COEFFICIENT_PROBABILITIES;
         let nodes = probabilities
             .as_flattened_mut()
@@ -305,7 +325,7 @@ impl Tokens {
     /// As the last partition of `frame`, which is padded to an even length.
     #[inline(never)]
     pub(super) fn append_to(
-        mut self,
+        self,
         frame: Vec<u8>,
         probabilities: &CoefficientProbabilities,
     ) -> Result<Vec<u8>> {
@@ -318,9 +338,8 @@ impl Tokens {
         for (to, symbol) in fixed.iter_mut().zip(0..512) {
             *to = Symbol(symbol);
         }
-        self.page.truncate(self.len);
         let mut writer = BoolWriter::new(frame);
-        for page in self.full_pages.into_iter().chain([self.page]) {
+        for page in self.pages {
             writer.write_all(page.iter().map(|&token| *symbols.at(token.into())));
         }
         let mut frame = writer.finish()?;

@@ -62,7 +62,7 @@ const readJson = <T>(file: string): T => parseJson<T>(readFileSync(file, "utf8")
 
 const root = mkdtempSync(join(tmpdir(), "image-benchmark-test-"));
 
-const benchmark = resolve("tools/bench/webp.ts");
+const benchmark = resolve("tools/bench/cli.ts");
 
 const helper = join(root, "encode.cjs");
 
@@ -332,4 +332,72 @@ test.concurrent("benchmark rejects different bytes from otherwise valid image va
   expect(existsSync(join(output, "summary.json"))).toBe(false);
   expect(readFileSync(join(output, "failure.txt"), "utf8").trim()).not.toBe("");
   expect(lines(join(output, "runs.jsonl"))).toHaveLength(1);
+});
+
+// One at a time, since these keep several cores busy and CI has few.
+test("benchmark covers animations, inspection, dry runs and moves of the built CLI", async () => {
+  const command = [resolve("target/release/img")];
+  const cases = ["gif", "inspect", "dry-run", "move"];
+
+  const { output, result } = await run(
+    JSON.stringify({ cases, rounds: 1, variants: [{ name: "cli", command }] }),
+    "kinds-of-work",
+  );
+
+  expect(result.status, result.stderr).toBe(0);
+
+  const summary = readJson<ReadonlyArray<SummaryEntry>>(join(output, "summary.json"));
+
+  expect(summary.map((entry) => [entry.case, entry.optimized])).toEqual([
+    ["gif", 1],
+    ["inspect", 0],
+    ["dry-run", 0],
+    ["move", 200],
+  ]);
+  expect(readdirSync(join(output, "move-cli-0-archive"))).toHaveLength(200);
+  expect(readdirSync(join(output, "move-cli-0-sources"))).toHaveLength(0);
+});
+
+test("benchmark accepts another PNG compression but no other pixels", async () => {
+  const command = [resolve("target/release/img")];
+
+  const compare = (name: string, flags: ReadonlyArray<string>) =>
+    run(
+      JSON.stringify({
+        cases: ["png-resize"],
+        rounds: 1,
+        variants: [
+          { name: "best", command },
+          { name: "other", command, flags },
+        ],
+      }),
+      name,
+    );
+
+  const [faster, different] = await Promise.all([
+    compare("other-compression", ["--compression", "2"]),
+    compare("other-pixels", ["--palette"]),
+  ]);
+
+  expect(faster.result.status, faster.result.stderr).toBe(0);
+
+  const [best, other] = readJson<ReadonlyArray<RunRow>>(join(faster.output, "runs.json"));
+
+  expect(best?.output_bytes).not.toBe(other?.output_bytes);
+  expect(different.result.status).not.toBe(0);
+  expect(readFileSync(join(different.output, "failure.txt"), "utf8")).toContain("Output changed");
+});
+
+test("benchmark does not time other tools on work they cannot do", async () => {
+  const { output, result } = await run(
+    JSON.stringify({
+      cases: ["png"],
+      rounds: 1,
+      variants: [{ name: "native", kind: "cwebp", command: ["cwebp"] }],
+    }),
+    "native-png",
+  );
+
+  expect(result.status).not.toBe(0);
+  expect(readFileSync(join(output, "failure.txt"), "utf8")).toContain("cwebp cannot run png");
 });

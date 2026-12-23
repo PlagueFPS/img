@@ -16,10 +16,6 @@ impl<Samples, Around, Outcome: Default> Default for Memo<'_, Samples, Around, Ou
 }
 
 impl<'a, Samples: PartialEq, Around: PartialEq + Copy, Outcome> Memo<'a, Samples, Around, Outcome> {
-    pub(super) const fn forget(&mut self) {
-        self.basis = None;
-    }
-
     #[inline(always)]
     pub(super) fn get(
         &mut self,

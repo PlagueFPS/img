@@ -853,6 +853,7 @@ dependencies = [
 name = "img-codecs"
 version = "0.4.1"
 dependencies = [
+ "flate2",
  "gif",
  "img-core",
  "img-parts",
@@ -863,8 +864,10 @@ dependencies = [
  "png",
  "quantette",
  "ravif",
+ "rayon",
  "resvg",
  "rgb",
+ "simd-adler32",
  "thiserror",
  "tiff",
  "webp",
@@ -908,6 +911,7 @@ dependencies = [
  "fast_image_resize",
  "img-codecs",
  "img-core",
+ "rayon",
  "tempfile",
 ]
 
@@ -917,6 +921,7 @@ version = "0.4.1"
 dependencies = [
  "image",
  "img-highway",
+ "rayon",
  "thiserror",
  "webp",
 ]

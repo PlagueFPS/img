@@ -1,3 +1,4 @@
+use img_core::Parallelism;
 use img_parts::Bytes;
 use img_parts::riff::RiffContent;
 use img_parts::webp::WebP;
@@ -332,11 +333,21 @@ impl FormatCodec for HighwayWebpCodec {
             img_webp::WebpMetadata::default()
         };
 
-        img_webp::encode(image.rgba, image.width, image.height, compression, metadata).map_err(
-            |err| CodecError::Encode {
-                format: "webp",
-                message: err.to_string(),
-            },
+        let threads = match options.parallelism {
+            Parallelism::WithinImage => rayon::current_num_threads(),
+            Parallelism::AcrossImages => 1,
+        };
+        img_webp::encode_with_threads(
+            image.rgba,
+            image.width,
+            image.height,
+            compression,
+            metadata,
+            threads,
         )
+        .map_err(|err| CodecError::Encode {
+            format: "webp",
+            message: err.to_string(),
+        })
     }
 }
