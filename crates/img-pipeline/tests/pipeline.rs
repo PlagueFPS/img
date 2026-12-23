@@ -583,48 +583,81 @@ fn encoding_all_sizes_at_once_changes_nothing() {
 }
 
 #[test]
-fn a_dry_run_finds_damaged_frames_and_a_real_run_fails_on_them() {
+fn damaged_frames_are_reported_alike_by_a_dry_run_and_a_real_one() {
     let dir = TempDir::new().unwrap();
-    let rgba: Vec<u8> = (0..64 * 64 * 4_u32)
-        .map(|i| if i % 4 == 3 { 255 } else { (i * i % 199) as u8 })
-        .collect();
-    let input = EncodeInput {
+    let frame = |seed: u32| Frame {
         width: 64,
         height: 64,
-        rgba: &rgba,
-        has_alpha: false,
-        metadata: &ImageMetadata::default(),
-        animation: None,
+        rgba: (0..64 * 64 * 4_u32)
+            .map(|i| {
+                if i % 4 == 3 {
+                    255
+                } else {
+                    (i * i % seed) as u8
+                }
+            })
+            .collect(),
+        delay_ms: 100,
     };
-    let mut gif = CodecRegistry::new()
-        .encode(OutputFormat::Gif, &input, &EncodeOptions::default())
-        .unwrap();
-    // Ends the data of the frame after a few blocks, then the file as usual.
-    let block = gif
-        .windows(2)
-        .rposition(|two| two[0] == 0xFF && two[1] != 0xFF)
-        .unwrap();
-    gif.truncate(block);
-    gif.extend_from_slice(&[0x00, 0x3B]);
-    let source = dir.path().join("damaged.gif");
-    fs::write(&source, gif).unwrap();
+    let animation = AnimationData {
+        frames: vec![frame(199), frame(193)],
+        loop_count: 0,
+    };
+    let encode = |animation| {
+        let input = EncodeInput {
+            width: 64,
+            height: 64,
+            rgba: &frame(199).rgba,
+            has_alpha: false,
+            metadata: &ImageMetadata::default(),
+            animation,
+        };
+        CodecRegistry::new()
+            .encode(OutputFormat::Gif, &input, &EncodeOptions::default())
+            .unwrap()
+    };
 
     let processor = PipelineProcessor::new();
-    assert!(processor.inspect(&source).is_err());
-    let mut config = OptimizeConfig::new(vec![source.clone()], dir.path().join("out"));
-    let job = Job {
-        source,
-        output: dir.path().join("out/damaged.webp"),
-        archive: None,
-        resize: ResizeSpec::Configured,
-    };
-    config.dry_run = true;
-    assert!(processor.validate_input(&job, &config).is_err());
+    for (name, mut gif) in [
+        ("still", encode(None)),
+        ("moving", encode(Some(&animation))),
+    ] {
+        // Ends the data of the last frame early, then the file as usual.
+        let block = gif
+            .windows(2)
+            .rposition(|two| two[0] == 0xFF && two[1] != 0xFF)
+            .unwrap();
+        gif.truncate(block);
+        gif.extend_from_slice(&[0x00, 0x3B]);
+        let source = dir.path().join(format!("{name}.gif"));
+        fs::write(&source, gif).unwrap();
+        assert!(processor.inspect(&source).is_err());
 
-    config.dry_run = false;
-    let failed = match processor.validate_input(&job, &config) {
-        Err(_) => true,
-        Ok(info) => processor.encode(&job, &config, &info).is_err(),
-    };
-    assert!(failed);
+        for format in [OutputFormat::Gif, OutputFormat::Webp] {
+            for resize in [ResizeSpec::Configured, ResizeSpec::Width { width: 5000 }] {
+                let job = Job {
+                    source: source.clone(),
+                    output: dir.path().join("out/unused"),
+                    archive: None,
+                    resize,
+                };
+                let mut config = OptimizeConfig::new(vec![source.clone()], dir.path().join("out"));
+                config.format = format;
+                config.dry_run = true;
+                let Err(JobError::Failed(planned)) = processor.validate_input(&job, &config) else {
+                    panic!("the dry run accepted {name} as {format}");
+                };
+                assert!(planned.starts_with("Cannot read "), "{planned}");
+
+                config.dry_run = false;
+                let real = processor
+                    .validate_input(&job, &config)
+                    .and_then(|info| processor.encode(&job, &config, &info));
+                let Err(JobError::Failed(real)) = real else {
+                    panic!("the real run took {name} as {format} for something else");
+                };
+                assert_eq!(real, planned);
+            }
+        }
+    }
 }

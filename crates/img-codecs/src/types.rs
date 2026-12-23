@@ -264,6 +264,27 @@ pub struct EncodeInput<'a> {
     pub animation: Option<&'a AnimationData>,
 }
 
+impl EncodeInput<'_> {
+    /// For encoders that rely on `rgba` having all pixels of a still image, and no more.
+    pub(crate) fn check_size(&self, format: &'static str) -> Result<(), CodecError> {
+        let (width, height) = (self.width, self.height);
+        if width == 0 || height == 0 {
+            return Err(CodecError::InvalidDimensions { width, height });
+        }
+        let expected = u128::from(width) * u128::from(height) * 4;
+        if self.rgba.len() as u128 != expected {
+            return Err(CodecError::Encode {
+                format,
+                message: format!(
+                    "{width}x{height} takes {expected} bytes of RGBA, but there are {}",
+                    self.rgba.len()
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 pub fn check_pixel_limit(width: u32, height: u32, max_pixels: u64) -> Result<u64, CodecError> {
     if width == 0 || height == 0 {
         return Err(CodecError::InvalidDimensions { width, height });

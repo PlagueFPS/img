@@ -30,7 +30,7 @@ Peak memory in MiB, before and after: photo 71 and 75, `--sizes` 222 and 115, PN
 
 ## Outputs
 
-34 inputs of all formats, including damaged ones, went through 31 combinations of options, with the default concurrency, with one thread, and five of them on their own. Files, reports and exit codes were identical to those of the old build. PNG files had identical pixels and metadata.
+34 inputs of all formats, including damaged ones, went through 31 combinations of options, with the default concurrency, with one thread, and five of them on their own. Files, reports and exit codes were identical to those of the old build. So were those for 4 GIFs with damaged frames in 7 kinds of runs each. PNG files had identical pixels and metadata.
 
 ## PNG compression stays at 9
 

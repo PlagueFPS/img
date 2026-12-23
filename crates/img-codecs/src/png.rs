@@ -218,6 +218,7 @@ impl FormatCodec for PngCodec {
         image: &EncodeInput<'_>,
         options: &EncodeOptions,
     ) -> Result<Vec<u8>, CodecError> {
+        image.check_size("png")?;
         let mut out = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut out, image.width, image.height);

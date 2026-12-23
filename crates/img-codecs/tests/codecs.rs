@@ -739,3 +739,41 @@ fn the_head_of_a_jpeg_tells_as_much_as_all_of_it() {
         assert!(was_enough);
     }
 }
+
+#[test]
+fn a_buffer_that_does_not_fit_the_image_is_an_error() {
+    let registry = CodecRegistry::new();
+    let meta = ImageMetadata::default();
+    let rgba = textured_rgba(20, 10);
+    let mut too_long = rgba.clone();
+    too_long.extend_from_slice(&[0; 4]);
+    for (width, height, rgba) in [
+        (0, 0, &[][..]),
+        (0, 10, &[]),
+        (20, 0, &[]),
+        (20, 10, &rgba[..40]),
+        (20, 10, &rgba[..rgba.len() - 1]),
+        (20, 10, &too_long),
+        (u32::MAX, u32::MAX, &rgba),
+    ] {
+        for format in [OutputFormat::Png, OutputFormat::Tiff, OutputFormat::Webp] {
+            for (compression, palette) in [(9, false), (2, false), (9, true)] {
+                let input = EncodeInput {
+                    width,
+                    height,
+                    rgba,
+                    has_alpha: true,
+                    metadata: &meta,
+                    animation: None,
+                };
+                let options = EncodeOptions {
+                    compression,
+                    palette,
+                    ..EncodeOptions::default()
+                };
+                let result = registry.encode(format, &input, &options);
+                assert!(result.is_err(), "{format} {width}x{height} {}", rgba.len());
+            }
+        }
+    }
+}

@@ -265,6 +265,7 @@ impl FormatCodec for TiffCodec {
         image: &EncodeInput<'_>,
         options: &EncodeOptions,
     ) -> Result<Vec<u8>, CodecError> {
+        image.check_size("tiff")?;
         let mut cursor = Cursor::new(Vec::new());
         let compression = if options.lossless {
             StripCompression::Lzw
