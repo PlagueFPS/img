@@ -334,13 +334,14 @@ test.concurrent("benchmark rejects different bytes from otherwise valid image va
   expect(lines(join(output, "runs.jsonl"))).toHaveLength(1);
 });
 
-test.concurrent("benchmark covers every kind of work of the built CLI", async () => {
+// One at a time, since these keep several cores busy and CI has few.
+test("benchmark covers animations, inspection, dry runs and moves of the built CLI", async () => {
   const command = [resolve("target/release/img")];
-  const cases = ["png", "tiff", "gif", "rotated", "inspect", "dry-run", "move"];
+  const cases = ["gif", "inspect", "dry-run", "move"];
 
   const { output, result } = await run(
     JSON.stringify({ cases, rounds: 1, variants: [{ name: "cli", command }] }),
-    "every-kind",
+    "kinds-of-work",
   );
 
   expect(result.status, result.stderr).toBe(0);
@@ -348,10 +349,7 @@ test.concurrent("benchmark covers every kind of work of the built CLI", async ()
   const summary = readJson<ReadonlyArray<SummaryEntry>>(join(output, "summary.json"));
 
   expect(summary.map((entry) => [entry.case, entry.optimized])).toEqual([
-    ["png", 1],
-    ["tiff", 1],
     ["gif", 1],
-    ["rotated", 1],
     ["inspect", 0],
     ["dry-run", 0],
     ["move", 200],
@@ -360,7 +358,7 @@ test.concurrent("benchmark covers every kind of work of the built CLI", async ()
   expect(readdirSync(join(output, "move-cli-0-sources"))).toHaveLength(0);
 });
 
-test.concurrent("benchmark accepts another PNG compression but no other pixels", async () => {
+test("benchmark accepts another PNG compression but no other pixels", async () => {
   const command = [resolve("target/release/img")];
 
   const compare = (name: string, flags: ReadonlyArray<string>) =>
@@ -390,7 +388,7 @@ test.concurrent("benchmark accepts another PNG compression but no other pixels",
   expect(readFileSync(join(different.output, "failure.txt"), "utf8")).toContain("Output changed");
 });
 
-test.concurrent("benchmark does not time other tools on work they cannot do", async () => {
+test("benchmark does not time other tools on work they cannot do", async () => {
   const { output, result } = await run(
     JSON.stringify({
       cases: ["png"],

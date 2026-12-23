@@ -13,7 +13,7 @@ import {
 } from "effect";
 import { Argument, Command } from "effect/cli";
 import { Digest } from "effect/crypto";
-import sharp from "sharp";
+import sharp, { type Sharp } from "sharp";
 import { Dimensions, Input, Job, type Output } from "./image-protocol.ts";
 
 const Json = Schema.fromJsonString(Schema.Unknown);
@@ -36,10 +36,25 @@ const PHOTO = "tests/fixtures/test.jpg";
 
 const UI = "tests/fixtures/test2.png";
 
-const photoCrop = (repo: string, path: Path.Path, index: number, width: number) =>
-  sharp(path.join(repo, PHOTO))
-    .extract({ left: index * 12, top: index * 8, width: 3600, height: 2400 })
-    .resize(width);
+type Crop = (index: number, width: number) => Sharp;
+
+/** Decodes the photo only once for all of its crops. */
+const openPhoto = Effect.fn("openPhoto")(function* (repo: string) {
+  const path = yield* Path.Path;
+
+  const { data, info } = yield* image(() =>
+    sharp(path.join(repo, PHOTO)).raw().toBuffer({ resolveWithObject: true }),
+  );
+
+  const raw = { width: info.width, height: info.height, channels: info.channels };
+
+  const crop: Crop = (index, width) =>
+    sharp(data, { raw })
+      .extract({ left: index * 12, top: index * 8, width: 3600, height: 2400 })
+      .resize(width);
+
+  return crop;
+});
 
 /** Makes `count` files out of 12 different photo crops. */
 const preparePhotos = Effect.fn("preparePhotos")(function* (
@@ -51,9 +66,10 @@ const preparePhotos = Effect.fn("preparePhotos")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   yield* fs.makeDirectory(directory);
+  const crop = yield* openPhoto(repo);
 
   const crops = yield* Effect.forEach(Arr.range(0, 11), (index) =>
-    image(() => photoCrop(repo, path, index, width).jpeg({ quality: 95 }).toBuffer()),
+    image(() => crop(index, width).jpeg({ quality: 95 }).toBuffer()),
   );
 
   for (let index = 0; index < count; index++)
@@ -85,15 +101,21 @@ const prepareInput = Effect.fn("prepareInput")(function* (
       return yield* preparePhotos(repo, target, 200, 1280);
     case "thumbnails":
       return yield* preparePhotos(repo, target, 200, 320);
-    case "photo.png":
-      return yield* image(() => photoCrop(repo, path, 0, 1920).png().toFile(target));
+    case "photo.png": {
+      const crop = yield* openPhoto(repo);
+
+      return yield* image(() => crop(0, 1920).png().toFile(target));
+    }
+
     case "rotated.jpg":
       return yield* image(() =>
         sharp(path.join(repo, PHOTO)).withMetadata({ orientation: 6 }).jpeg().toFile(target),
       );
     case "animation.gif": {
+      const crop = yield* openPhoto(repo);
+
       const frames = yield* Effect.forEach(Arr.range(0, 11), (index) =>
-        image(() => photoCrop(repo, path, index, 480).png().toBuffer()),
+        image(() => crop(index, 480).png().toBuffer()),
       );
 
       return yield* image(() =>
