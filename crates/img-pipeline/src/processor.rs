@@ -80,6 +80,12 @@ enum Check {
     Quick,
 }
 
+struct Probed {
+    info: ProbeInfo,
+    /// The whole file, if there may be damage that a quick check did not look for.
+    unchecked: Option<Vec<u8>>,
+}
+
 /// An upright image to make outputs from. Several jobs can borrow it.
 struct Source<'a> {
     width: u32,
@@ -125,13 +131,27 @@ impl ImageProcessor for PipelineProcessor {
     }
 
     fn validate_input(&self, job: &Job, config: &OptimizeConfig) -> Result<InputInfo, JobError> {
-        if config.dry_run {
-            // This ends here, so it has to find what the decoder would.
-            return self.check_input(job, config, Check::Thorough);
-        }
-        // Damage that the quick check leaves out goes before whatever else is wrong.
-        self.check_input(job, config, Check::Quick)
-            .or_else(|_| self.check_input(job, config, Check::Thorough))
+        let cannot_read =
+            |err| JobError::Failed(format!("Cannot read {}: {err}", job.source.display()));
+        let options = decode_options_for(config, job.resize);
+        // A dry run ends here, so it has to find what the decoder would.
+        let check = if config.dry_run {
+            Check::Thorough
+        } else {
+            Check::Quick
+        };
+        let Probed { info, unchecked } = self
+            .probe_file(&job.source, &options, check)
+            .map_err(cannot_read)?;
+        check_input(info, job, config).map_err(|err| {
+            // Damage goes before whatever else is wrong.
+            let damage = unchecked.and_then(|bytes| {
+                self.registry
+                    .probe(&bytes, Some(&job.source), &options)
+                    .err()
+            });
+            damage.map_or(err, |damage| cannot_read(ProbeError::Codec(damage)))
+        })
     }
 
     fn encode(
@@ -192,7 +212,7 @@ impl ImageProcessor for PipelineProcessor {
 
     fn inspect(&self, path: &Path) -> Result<InspectResult, CoreError> {
         let file_meta = fs::metadata(path).map_err(|err| CoreError::io(path, err))?;
-        let probe = self
+        let Probed { info: probe, .. } = self
             .probe_file(path, &DecodeOptions::default(), Check::Thorough)
             .map_err(|err| match err {
                 ProbeError::Io(err) => CoreError::io(path, err),
@@ -223,90 +243,85 @@ fn read_source(path: &Path) -> Result<Vec<u8>, JobError> {
     fs::read(path).map_err(|err| JobError::Failed(format!("Cannot read {}: {err}", path.display())))
 }
 
-impl PipelineProcessor {
-    fn check_input(
-        &self,
-        job: &Job,
-        config: &OptimizeConfig,
-        check: Check,
-    ) -> Result<InputInfo, JobError> {
-        let opts = decode_options_for(config, job.resize);
-        let probe = self.probe_file(&job.source, &opts, check).map_err(|err| {
-            JobError::Failed(format!("Cannot read {}: {err}", job.source.display()))
-        })?;
-
-        if probe.format == InputFormat::Webp && probe.animated {
-            return Err(JobError::Failed(format!(
-                "Animated WebP input {} is not supported. Convert animated WebP files to still frames or animated GIF first.",
-                job.source.display()
-            )));
-        }
-
-        if probe.animated {
-            if probe.format != InputFormat::Gif || config.format != OutputFormat::Gif {
-                return Err(JobError::Failed(format!(
-                    "Cannot convert animated input {} to {}. Use --format gif with representable timing to preserve animation.",
-                    job.source.display(),
-                    config.format
-                )));
-            }
-
-            if probe.orientation != 1 {
-                return Err(JobError::Failed(format!(
-                    "Cannot auto-orient animated input {}. Normalize frame orientation before conversion.",
-                    job.source.display()
-                )));
-            }
-
-            if probe
-                .frame_delays_ms
-                .iter()
-                .any(|&d| !(10..=65_530).contains(&d) || !d.is_multiple_of(10))
-            {
-                return Err(JobError::Failed(format!(
-                    "Cannot preserve animation delays for {}. GIF encoding requires frame delays between 10 and 65530 milliseconds in steps of 10.",
-                    job.source.display()
-                )));
-            }
-
-            if probe.loop_count > 65_535 {
-                return Err(JobError::Failed(format!(
-                    "Cannot preserve animation loop count {} for {}. Encoding requires a loop count between 0 and 65535.",
-                    probe.loop_count,
-                    job.source.display()
-                )));
-            }
-        }
-
-        let (auto_w, auto_h) = probe.auto_oriented_dimensions();
-
-        if let ResizeSpec::Width { width } = job.resize
-            && !config.upscale
-            && width > auto_w
-        {
-            return Err(JobError::OversizedVariant(format!(
-                "Requested width {width} exceeds source width {auto_w} for {}. Use --upscale to allow enlargement.",
-                job.source.display()
-            )));
-        }
-
-        Ok(InputInfo {
-            width: auto_w,
-            height: auto_h,
-            animated: probe.animated,
-            frame_delays_ms: probe.frame_delays_ms,
-            loop_count: probe.loop_count,
-            notice: not_enlarged_notice(auto_w, auto_h, job.resize, config),
-        })
+/// Whether the image can be converted as the job asks for.
+fn check_input(
+    probe: ProbeInfo,
+    job: &Job,
+    config: &OptimizeConfig,
+) -> Result<InputInfo, JobError> {
+    if probe.format == InputFormat::Webp && probe.animated {
+        return Err(JobError::Failed(format!(
+            "Animated WebP input {} is not supported. Convert animated WebP files to still frames or animated GIF first.",
+            job.source.display()
+        )));
     }
 
+    if probe.animated {
+        if probe.format != InputFormat::Gif || config.format != OutputFormat::Gif {
+            return Err(JobError::Failed(format!(
+                "Cannot convert animated input {} to {}. Use --format gif with representable timing to preserve animation.",
+                job.source.display(),
+                config.format
+            )));
+        }
+
+        if probe.orientation != 1 {
+            return Err(JobError::Failed(format!(
+                "Cannot auto-orient animated input {}. Normalize frame orientation before conversion.",
+                job.source.display()
+            )));
+        }
+
+        if probe
+            .frame_delays_ms
+            .iter()
+            .any(|&d| !(10..=65_530).contains(&d) || !d.is_multiple_of(10))
+        {
+            return Err(JobError::Failed(format!(
+                "Cannot preserve animation delays for {}. GIF encoding requires frame delays between 10 and 65530 milliseconds in steps of 10.",
+                job.source.display()
+            )));
+        }
+
+        if probe.loop_count > 65_535 {
+            return Err(JobError::Failed(format!(
+                "Cannot preserve animation loop count {} for {}. Encoding requires a loop count between 0 and 65535.",
+                probe.loop_count,
+                job.source.display()
+            )));
+        }
+    }
+
+    let (auto_w, auto_h) = probe.auto_oriented_dimensions();
+
+    if let ResizeSpec::Width { width } = job.resize
+        && !config.upscale
+        && width > auto_w
+    {
+        return Err(JobError::OversizedVariant(format!(
+            "Requested width {width} exceeds source width {auto_w} for {}. Use --upscale to allow enlargement.",
+            job.source.display()
+        )));
+    }
+
+    Ok(InputInfo {
+        width: auto_w,
+        height: auto_h,
+        animated: probe.animated,
+        frame_delays_ms: probe.frame_delays_ms,
+        loop_count: probe.loop_count,
+        notice: not_enlarged_notice(auto_w, auto_h, job.resize, config),
+    })
+}
+
+impl PipelineProcessor {
     /// Reads no more of the file than it takes.
     fn probe_file(
         &self,
         path: &Path,
         options: &DecodeOptions,
         check: Check,
-    ) -> Result<ProbeInfo, ProbeError> {
+    ) -> Result<Probed, ProbeError> {
         let mut file = File::open(path).map_err(ProbeError::Io)?;
         let mut bytes = Vec::with_capacity(HEAD_LEN);
         file.by_ref()
@@ -314,15 +329,28 @@ impl PipelineProcessor {
             .read_to_end(&mut bytes)
             .map_err(ProbeError::Io)?;
         if let Some(info) = self.registry.probe_head(&bytes, Some(path), options) {
-            return Ok(info);
+            return Ok(Probed {
+                info,
+                unchecked: None,
+            });
         }
 
         file.read_to_end(&mut bytes).map_err(ProbeError::Io)?;
-        match check {
-            Check::Thorough => self.registry.probe(&bytes, Some(path), options),
-            Check::Quick => self.registry.probe_structure(&bytes, Some(path), options),
+        if check == Check::Quick
+            && let Ok(info) = self.registry.probe_structure(&bytes, Some(path), options)
+        {
+            // For other formats this is all there is to check without decoding.
+            let unchecked = (info.format == InputFormat::Gif).then_some(bytes);
+            return Ok(Probed { info, unchecked });
         }
-        .map_err(ProbeError::Codec)
+        let info = self
+            .registry
+            .probe(&bytes, Some(path), options)
+            .map_err(ProbeError::Codec)?;
+        Ok(Probed {
+            info,
+            unchecked: None,
+        })
     }
 
     fn decode(
@@ -339,7 +367,7 @@ impl PipelineProcessor {
             .map_err(|err| {
                 // Report what the quick check left to the decoder as a dry run does.
                 let source = job.source.display();
-                let message = match self.probe_file(&job.source, &options, Check::Thorough) {
+                let message = match self.registry.probe(bytes, Some(&job.source), &options) {
                     Err(err) => format!("Cannot read {source}: {err}"),
                     Ok(_) => format!("Cannot decode {source}: {err}"),
                 };

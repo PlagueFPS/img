@@ -1,9 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use img_codecs::png::PngCodec;
 use img_codecs::{
-    AnimationData, CodecRegistry, DecodeOptions, EncodeInput, EncodeOptions, Frame, ImageMetadata,
+    AnimationData, CodecError, CodecRegistry, DecodeOptions, DecodedImage, EncodeInput,
+    EncodeOptions, FormatCodec, Frame, ImageMetadata, InputFormat, ProbeInfo,
 };
 use img_core::{
     FitMode, ImageProcessor, Job, JobError, OptimizeConfig, OutputFormat, Parallelism, Position,
@@ -660,4 +663,53 @@ fn damaged_frames_are_reported_alike_by_a_dry_run_and_a_real_one() {
             }
         }
     }
+}
+
+/// Counts how often a source is probed, and changes nothing.
+struct CountingCodec {
+    codec: Arc<dyn FormatCodec>,
+    probes: Arc<AtomicUsize>,
+}
+
+impl FormatCodec for CountingCodec {
+    fn probe(&self, bytes: &[u8], options: &DecodeOptions) -> Result<ProbeInfo, CodecError> {
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        self.codec.probe(bytes, options)
+    }
+
+    fn decode(&self, bytes: &[u8], options: &DecodeOptions) -> Result<DecodedImage, CodecError> {
+        self.codec.decode(bytes, options)
+    }
+
+    fn encode(
+        &self,
+        image: &EncodeInput<'_>,
+        options: &EncodeOptions,
+    ) -> Result<Vec<u8>, CodecError> {
+        self.codec.encode(image, options)
+    }
+}
+
+#[test]
+fn an_oversized_variant_is_probed_only_once() {
+    let dir = TempDir::new().unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let codec = CountingCodec {
+        codec: Arc::new(PngCodec),
+        probes: Arc::clone(&probes),
+    };
+    let registry = CodecRegistry::new().with_codec(InputFormat::Png, Arc::new(codec));
+    let processor = PipelineProcessor::with_registry(registry);
+
+    let source = repo_fixture("test2.png");
+    let job = Job {
+        source: source.clone(),
+        output: dir.path().join("unused"),
+        archive: None,
+        resize: ResizeSpec::Width { width: 5000 },
+    };
+    let config = OptimizeConfig::new(vec![source], dir.path().join("out"));
+    let result = processor.validate_input(&job, &config);
+    assert!(matches!(result, Err(JobError::OversizedVariant(_))));
+    assert_eq!(probes.load(Ordering::Relaxed), 1);
 }
