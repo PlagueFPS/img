@@ -32,6 +32,12 @@ breaking changes. For changes with no user-facing effect, run
 Pull requests that touch native code also run **Release builds**, which builds and
 tests every released platform without publishing.
 
+The Apple Silicon binary is cross-compiled on an Intel Mac runner, because GitHub's
+arm64 macOS runners are sometimes unavailable. The release only checks that binary's
+architecture, signature, and minimum macOS version. It runs for real in the
+**Test (aarch64-apple-darwin)** job on pull requests, so check that job on the
+release PR before merging. If it was cancelled for lack of a runner, re-run it.
+
 To publish a version that is already on `main` but was never released, open
 **Actions > Rust Release > Run workflow** and select `main`. The optional version
 input must match `package.json`. Pending non-empty changesets block publication.

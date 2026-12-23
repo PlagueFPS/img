@@ -81,6 +81,13 @@ jobs:
   release:
     name: Publish npm & GitHub Release
     needs: [prepare, verify, build]
+    # The build workflow skips its pull-request-only job here. Check results explicitly
+    # so that a skipped job inside it cannot skip publishing.
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.verify.result == 'success' &&
+      needs.build.result == 'success'
     runs-on: ubuntu-latest
     concurrency:
       group: npm-publish
