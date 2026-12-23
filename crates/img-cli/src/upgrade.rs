@@ -14,7 +14,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 use zip::ZipArchive;
 
-const DEFAULT_REPO: &str = "PlagueFPS/img";
+const DEFAULT_REPO: &str = "plagueoss/img";
 const DEFAULT_API_BASE: &str = "https://api.github.com";
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;

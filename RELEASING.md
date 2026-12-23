@@ -58,13 +58,22 @@ When adding a platform, set up its trusted publisher before the first release th
 includes it. You need npm 11.15.0 or later, 2FA enabled, and `npm login`:
 
 ```sh
-npm trust github @plaguefps/img-linux-x64-gnu --file publish.yml --repo PlagueFPS/img --allow-publish
+npm trust github @plaguefps/img-linux-x64-gnu --file publish.yml --repo plagueoss/img --allow-publish
 ```
 
 npm expires a new trusted publisher that has no successful publish within 2 days,
-so do this shortly before a release. If the workflow file is renamed, replace the
-trusted publisher on every package. Use `npm trust list <package>` and
+so do this shortly before a release. If the workflow file is renamed or the repository
+moves to another owner or name, replace the trusted publisher on every package. The
+`repository` URL in `package.json` and `scripts/stage-npm-packages.mjs` must also match
+the GitHub repository exactly, including case. Use `npm trust list <package>` and
 `npm trust revoke <package> --id=<id>` to remove an old one.
+
+## Set up GitHub
+
+**Prepare release** opens the release PR with the workflow's own token. Enable
+**Allow GitHub Actions to create and approve pull requests** under
+**Settings > Actions > General**, first for the organization and then for the
+repository. Otherwise it cannot create the PR.
 
 ## Recover from an interrupted release
 

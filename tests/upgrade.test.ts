@@ -164,8 +164,8 @@ const startMockReleaseServer = async (
     const url = req.url ?? "";
 
     if (
-      url === "/repos/PlagueFPS/img/releases/latest" ||
-      url === `/repos/PlagueFPS/img/releases/tags/${tag}`
+      url === "/repos/plagueoss/img/releases/latest" ||
+      url === `/repos/plagueoss/img/releases/tags/${tag}`
     ) {
       res.setHeader("content-type", "application/json");
       res.end(

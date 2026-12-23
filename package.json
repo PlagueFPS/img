@@ -2,14 +2,14 @@
   "name": "@plaguefps/img",
   "version": "0.5.0",
   "description": "An agent-friendly image optimization CLI written in Rust.",
-  "homepage": "https://github.com/PlagueFPS/img#readme",
+  "homepage": "https://github.com/plagueoss/img#readme",
   "bugs": {
-    "url": "https://github.com/PlagueFPS/img/issues"
+    "url": "https://github.com/plagueoss/img/issues"
   },
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/PlagueFPS/img.git"
+    "url": "git+https://github.com/plagueoss/img.git"
   },
   "bin": {
     "img": "npm/img/bin/img.mjs"

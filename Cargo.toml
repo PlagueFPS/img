@@ -6,7 +6,7 @@ resolver = "2"
 version = "0.5.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/plaguefps/image-optimizer"
+repository = "https://github.com/plagueoss/img"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
