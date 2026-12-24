@@ -1,10 +1,18 @@
 name: Release builds
 
 # Rust Release calls this to build a release. Pull requests that touch native code
-# run it too, so a platform that does not build is found before a release.
+# run it too, so a platform that does not build is found before a release. Pushes to
+# main run it to fill the Cargo caches that pull requests and releases restore.
 on:
   workflow_call:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/build.yml"
   pull_request:
     paths:
       - "crates/**"
@@ -18,11 +26,22 @@ permissions:
 
 concurrency:
   group: release-builds-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A release also has the push event, but runs under the calling workflow's name.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.workflow == 'Release builds') }}
+
+env:
+  # Saving takes up to two minutes on macOS, so releases only restore. Pull request
+  # caches are invisible to other branches and would push out the ones from main.
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && github.workflow == 'Release builds' }}
 
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    # Rust Release already builds release commits, so do not compete for its runners.
+    if: >-
+      github.workflow != 'Release builds' ||
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(release): version package')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -98,6 +117,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ env.SAVE_CACHE }}
 
       - name: Build release binary
         shell: bash
@@ -131,13 +151,6 @@ jobs:
           test "$(lipo -archs "$BIN")" = "arm64"
           codesign --verify --strict --verbose "$BIN"
           test "$(vtool -show-build "$BIN" | awk '$1 == "minos" { print $2 }')" = "$MIN_MACOS"
-
-      - name: Test codecs on this platform
-        if: ${{ !matrix.cross }}
-        shell: bash
-        env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
-        run: cargo test --release --locked --target "${{ matrix.target }}" -p img-highway -p img-webp -p img-codecs -p img-pipeline
 
       - name: Stage binary and standalone archive (Unix)
         if: matrix.archive_ext == 'tar.gz'
@@ -206,7 +219,78 @@ jobs:
         with:
           name: archive-${{ matrix.target }}
           path: artifacts/archives
+          compression-level: 0
           if-no-files-found: error
+
+  # Separate from the build, so that a release takes as long as the slower of the two
+  # and not their sum.
+  test:
+    name: Test (${{ matrix.target }})
+    if: >-
+      github.workflow != 'Release builds' ||
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(release): version package')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            cxx: g++-14
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            cxx: g++-14
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
+            macosx_deployment_target: "11.0"
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # The vendored WebP encoder passes lambda parameters to consteval functions, which
+      # the default GCC 13 and Clang 18 on Ubuntu 24.04 reject.
+      - name: Use a newer GCC for C++
+        if: matrix.cxx
+        shell: bash
+        env:
+          CXX_OVERRIDE: ${{ matrix.cxx }}
+        run: |
+          "$CXX_OVERRIDE" --version
+          echo "CXX=$CXX_OVERRIDE" >> "$GITHUB_ENV"
+
+      # MSVC rejects the dispatch templates in img-highway. Visual Studio's own Clang
+      # matches its C++ headers, unlike the standalone LLVM on the runner.
+      - name: Use Visual Studio's Clang for C++
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $clang = & $vswhere -latest -products * -find "VC\Tools\Llvm\x64\bin\clang-cl.exe" | Select-Object -First 1
+          if (-not $clang) { throw "Visual Studio's clang-cl was not found" }
+          & $clang --version
+          Split-Path $clang | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "CXX=clang-cl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ env.SAVE_CACHE }}
+
+      - name: Test codecs on this platform
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
+        run: cargo test --profile release-test --locked --target "${{ matrix.target }}" -p img-highway -p img-webp -p img-codecs -p img-pipeline
 
   # Runs only on pull requests, including the release PR, so a shortage of arm64 macOS
   # runners cannot block publishing.
@@ -245,4 +329,4 @@ jobs:
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo test --release --locked -p img-highway -p img-webp -p img-codecs -p img-pipeline
+        run: cargo test --profile release-test --locked -p img-highway -p img-webp -p img-codecs -p img-pipeline

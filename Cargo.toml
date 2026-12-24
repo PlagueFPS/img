@@ -52,3 +52,11 @@ lto = "thin"
 codegen-units = 1
 opt-level = 3
 strip = "symbols"
+
+# Optimized tests. ThinLTO would run again for every test binary, which takes longer
+# than everything else in a release, so only the shipped binary uses it.
+[profile.release-test]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+strip = "none"

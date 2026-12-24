@@ -32,6 +32,13 @@ breaking changes. For changes with no user-facing effect, run
 Pull requests that touch native code also run **Release builds**, which builds and
 tests every released platform without publishing.
 
+**Release builds** also runs when native code merges to `main`, to fill the Cargo caches
+that releases restore. A release never saves caches, so one that starts before that run
+finishes, or after a new Rust version, compiles every dependency and takes longer.
+
+Codec tests run beside the builds with the `release-test` profile, which is `release`
+without ThinLTO. The published binary still uses ThinLTO and gets a smoke test.
+
 The Apple Silicon binary is cross-compiled on an Intel Mac runner, because GitHub's
 arm64 macOS runners are sometimes unavailable. The release only checks that binary's
 architecture, signature, and minimum macOS version. It runs for real in the
