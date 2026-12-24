@@ -1,5 +1,11 @@
 # @plaguefps/img
 
+## 0.5.1
+
+### Patch Changes
+
+- 23128b2: Point `img upgrade`, download links, and package metadata at the project's new home, `plagueoss/img`. The npm package name is unchanged, and `img upgrade` in earlier versions keeps working through GitHub's redirect.
+
 ## 0.5.0
 
 ### Minor Changes
