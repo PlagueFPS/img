@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-const RELEASES_URL = "https://github.com/PlagueFPS/img/releases";
+const RELEASES_URL = "https://github.com/plagueoss/img/releases";
 
 const PLATFORMS = {
   "linux:x64": { pkg: "@plaguefps/img-linux-x64-gnu", bin: "bin/img" },

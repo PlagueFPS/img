@@ -12,13 +12,13 @@ const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 
 const REPOSITORY = {
   type: "git",
-  url: "git+https://github.com/PlagueFPS/img.git",
+  url: "git+https://github.com/plagueoss/img.git",
 };
 
-const HOMEPAGE = "https://github.com/PlagueFPS/img#readme";
+const HOMEPAGE = "https://github.com/plagueoss/img#readme";
 
 const BUGS = {
-  url: "https://github.com/PlagueFPS/img/issues",
+  url: "https://github.com/plagueoss/img/issues",
 };
 
 const PUBLISH_CONFIG = {
