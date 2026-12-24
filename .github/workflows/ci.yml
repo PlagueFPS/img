@@ -12,9 +12,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Pull request caches are invisible to other branches and would push out the ones
+  # from main. Releases skip saving to finish sooner.
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && github.workflow == 'CI' }}
+
 jobs:
   rust:
-    name: Rust Check, Test & Build
+    name: Rust Check & Test
     runs-on: ubuntu-latest
 
     steps:
@@ -28,6 +33,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
 
       - name: Check Cargo version matches package.json
         run: node scripts/sync-cargo-version.mjs --check
@@ -41,6 +48,22 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+  binary:
+    name: Build CLI
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
+
       - name: Build release binary
         run: cargo build --release --bin img
 
@@ -53,7 +76,7 @@ jobs:
 
   ci:
     name: JS Check & CLI Parity Tests
-    needs: rust
+    needs: binary
     strategy:
       matrix:
         node: [22.19.0, 24]

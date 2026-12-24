@@ -6,7 +6,7 @@ license = "MIT AND Apache-2.0"
 repository.workspace = true
 
 [build-dependencies]
-cc = "1"
+cc = { version = "1", features = ["parallel"] }
 
 [lints.clippy]
 correctness = { level = "deny", priority = -1 }
