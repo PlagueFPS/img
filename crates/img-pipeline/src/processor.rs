@@ -257,11 +257,11 @@ fn check_input(
     }
 
     if probe.animated {
-        if probe.format != InputFormat::Gif || config.format != OutputFormat::Gif {
+        if probe.format != InputFormat::Gif || job.format != OutputFormat::Gif {
             return Err(JobError::Failed(format!(
                 "Cannot convert animated input {} to {}. Use --format gif with representable timing to preserve animation.",
                 job.source.display(),
-                config.format
+                job.format
             )));
         }
 
@@ -465,7 +465,7 @@ impl PipelineProcessor {
             JobError::Failed(format!("Cannot resize {}: {err}", job.source.display()))
         })?;
 
-        if config.flatten || (config.format == OutputFormat::Jpeg && out_alpha) {
+        if config.flatten || (job.format == OutputFormat::Jpeg && out_alpha) {
             flatten_rgba(out_rgba.to_mut(), background);
             out_alpha = false;
         }
@@ -478,7 +478,7 @@ impl PipelineProcessor {
             metadata: &metadata,
             animation: None,
         };
-        self.encode_output(job, config, &encode_input, &options)
+        self.encode_output(job, &encode_input, &options)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -501,7 +501,7 @@ impl PipelineProcessor {
                 metadata: &ImageMetadata::default(),
                 animation: Some(animation),
             };
-            return self.encode_output(job, config, &encode_input, options);
+            return self.encode_output(job, &encode_input, options);
         }
 
         let transform = |frame: &Frame| {
@@ -559,18 +559,17 @@ impl PipelineProcessor {
             metadata: &ImageMetadata::default(),
             animation: Some(&out_animation),
         };
-        self.encode_output(job, config, &encode_input, options)
+        self.encode_output(job, &encode_input, options)
     }
 
     fn encode_output(
         &self,
         job: &Job,
-        config: &OptimizeConfig,
         image: &EncodeInput<'_>,
         options: &EncodeOptions,
     ) -> Result<Vec<u8>, JobError> {
         self.registry
-            .encode(config.format, image, options)
+            .encode(job.format, image, options)
             .map_err(|err| {
                 JobError::Failed(format!("Cannot encode {}: {err}", job.source.display()))
             })

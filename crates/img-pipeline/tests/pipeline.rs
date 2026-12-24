@@ -112,7 +112,7 @@ fn fit_modes_produce_expected_dimensions_and_padding() {
 
     for (fit, (tw, th), (exp_w, exp_h)) in cases {
         let mut config = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
-        config.format = OutputFormat::Png;
+        config.format = Some(OutputFormat::Png);
         config.width = tw;
         config.height = th;
         config.fit = fit;
@@ -122,6 +122,7 @@ fn fit_modes_produce_expected_dimensions_and_padding() {
             source: src.clone(),
             output: dir.path().join("out/res.png"),
             archive: None,
+            format: OutputFormat::Png,
             resize: ResizeSpec::Configured,
         };
         let info = processor.validate_input(&job, &config).unwrap();
@@ -170,7 +171,7 @@ fn cover_compass_and_smart_crop_select_expected_regions() {
 
     let run_crop = |position: Position| -> Vec<u8> {
         let mut config = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
-        config.format = OutputFormat::Png;
+        config.format = Some(OutputFormat::Png);
         config.width = 100;
         config.height = 100;
         config.fit = FitMode::Cover;
@@ -179,6 +180,7 @@ fn cover_compass_and_smart_crop_select_expected_regions() {
             source: src.clone(),
             output: dir.path().join("out/crop.png"),
             archive: None,
+            format: OutputFormat::Png,
             resize: ResizeSpec::Configured,
         };
         let info = processor.validate_input(&job, &config).unwrap();
@@ -232,7 +234,7 @@ fn flatten_composites_alpha_onto_background() {
     let processor = PipelineProcessor::new();
 
     let mut config = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
-    config.format = OutputFormat::Png;
+    config.format = Some(OutputFormat::Png);
     config.flatten = true;
     config.background = "#ffffff".to_owned();
 
@@ -240,6 +242,7 @@ fn flatten_composites_alpha_onto_background() {
         source: src,
         output: dir.path().join("out/flat.png"),
         archive: None,
+        format: OutputFormat::Png,
         resize: ResizeSpec::Configured,
     };
     let info = processor.validate_input(&job, &config).unwrap();
@@ -268,13 +271,14 @@ fn oversized_variant_error_without_upscale_and_succeeds_with_upscale() {
     let processor = PipelineProcessor::new();
 
     let mut config = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
-    config.format = OutputFormat::Webp;
+    config.format = Some(OutputFormat::Webp);
     config.upscale = false;
 
     let job = Job {
         source: src,
         output: dir.path().join("out/small-128.webp"),
         archive: None,
+        format: OutputFormat::Webp,
         resize: ResizeSpec::Width { width: 128 },
     };
 
@@ -315,12 +319,13 @@ fn exif_auto_orientation_and_metadata_preservation() {
 
     // Preserving metadata: pixels rotated to 20x40, metadata kept, EXIF orientation normalized to 1.
     let mut config = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
-    config.format = OutputFormat::Png;
+    config.format = Some(OutputFormat::Png);
     config.metadata = true;
     let job = Job {
         source: src.clone(),
         output: dir.path().join("out/oriented.png"),
         archive: None,
+        format: OutputFormat::Png,
         resize: ResizeSpec::Configured,
     };
     let info = processor.validate_input(&job, &config).unwrap();
@@ -398,23 +403,25 @@ fn animated_gif_resize_and_format_guard() {
 
     // Animated GIF -> WebP must be rejected.
     let mut webp_cfg = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
-    webp_cfg.format = OutputFormat::Webp;
+    webp_cfg.format = Some(OutputFormat::Webp);
     let job_webp = Job {
         source: src.clone(),
         output: dir.path().join("out/anim.webp"),
         archive: None,
+        format: OutputFormat::Webp,
         resize: ResizeSpec::Configured,
     };
     assert!(processor.validate_input(&job_webp, &webp_cfg).is_err());
 
     // Animated GIF -> GIF resized to width 20 preserves frames, delays, loop count.
     let mut gif_cfg = OptimizeConfig::new(vec![src.clone()], dir.path().join("out"));
-    gif_cfg.format = OutputFormat::Gif;
+    gif_cfg.format = Some(OutputFormat::Gif);
     gif_cfg.width = 20;
     let job_gif = Job {
         source: src,
         output: dir.path().join("out/anim.gif"),
         archive: None,
+        format: OutputFormat::Gif,
         resize: ResizeSpec::Configured,
     };
     let info = processor.validate_input(&job_gif, &gif_cfg).unwrap();
@@ -472,6 +479,7 @@ fn notice_explains_only_outputs_limited_by_missing_upscale() {
             source: src.clone(),
             output: dir.path().join("out/small.webp"),
             archive: None,
+            format: OutputFormat::Webp,
             resize: ResizeSpec::Configured,
         };
         PipelineProcessor::new()
@@ -545,7 +553,7 @@ fn encoding_all_sizes_at_once_changes_nothing() {
             (OutputFormat::Tiff, false, true),
         ] {
             let mut config = OptimizeConfig::new(vec![source.clone()], dir.path().join("out"));
-            config.format = format;
+            config.format = Some(format);
             config.metadata = metadata;
             config.flatten = flatten;
             let mut jobs = Vec::new();
@@ -558,6 +566,7 @@ fn encoding_all_sizes_at_once_changes_nothing() {
                     source: source.clone(),
                     output: dir.path().join("out/unused"),
                     archive: None,
+                    format,
                     resize,
                 });
             }
@@ -642,10 +651,11 @@ fn damaged_frames_are_reported_alike_by_a_dry_run_and_a_real_one() {
                     source: source.clone(),
                     output: dir.path().join("out/unused"),
                     archive: None,
+                    format,
                     resize,
                 };
                 let mut config = OptimizeConfig::new(vec![source.clone()], dir.path().join("out"));
-                config.format = format;
+                config.format = Some(format);
                 config.dry_run = true;
                 let Err(JobError::Failed(planned)) = processor.validate_input(&job, &config) else {
                     panic!("the dry run accepted {name} as {format}");
@@ -706,6 +716,7 @@ fn an_oversized_variant_is_probed_only_once() {
         source: source.clone(),
         output: dir.path().join("unused"),
         archive: None,
+        format: OutputFormat::Webp,
         resize: ResizeSpec::Width { width: 5000 },
     };
     let config = OptimizeConfig::new(vec![source], dir.path().join("out"));

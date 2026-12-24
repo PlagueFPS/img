@@ -83,8 +83,21 @@ const execImg = (args: ReadonlyArray<string>, cwd = root): Promise<ExecResult> =
     });
   });
 
-const run = (output: string, extra: ReadonlyArray<string> = [], input = source) =>
-  execImg(["optimize", "--source", input, "--output", output, "--json", ...extra]);
+/** Writes WebP unless `extra` has a `--format`. */
+const run = (output: string, extra: ReadonlyArray<string> = [], input = source) => {
+  const format = extra.includes("--format") ? [] : ["--format", "webp"];
+
+  return execImg([
+    "optimize",
+    "--source",
+    input,
+    "--output",
+    output,
+    "--json",
+    ...format,
+    ...extra,
+  ]);
+};
 
 interface Metrics {
   readonly inputBytes: number;
@@ -256,6 +269,72 @@ test.concurrent.each(["webp", "avif", "jpeg", "png"] as const)(
     expect(metadata.xmp).toBeUndefined();
   },
 );
+
+test.concurrent("keeps each input's format and file name without --format, and turns SVG into PNG", async () => {
+  const input = join(root, "keep-input");
+  mkdirSync(input);
+  copyFileSync(join(source, "photo.jpg"), join(input, "photo.JPG"));
+
+  for (const format of ["png", "webp", "avif", "tiff"] as const) {
+    await sharp(join(source, "photo.jpg"))
+      .resize(64)
+      .toFormat(format)
+      .toFile(join(input, `${format}.${format}`));
+  }
+
+  await createAnimatedGif(join(input, "moving.gif"));
+  writeFileSync(
+    join(input, "icon.svg"),
+    '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="red"/></svg>',
+  );
+
+  const output = join(root, "keep-output");
+  const args = ["optimize", input, "-o", output, "--width", "16", "--sizes", "8", "--json"];
+  const result = await execImg(args);
+
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+
+  const expected = [
+    ["photo", "JPG", "jpeg"],
+    ["png", "png", "png"],
+    ["webp", "webp", "webp"],
+    ["avif", "avif", "heif"],
+    ["tiff", "tiff", "tiff"],
+    ["moving", "gif", "gif"],
+    ["icon", "png", "png"],
+  ] as const;
+
+  expect(readdirSync(output)).toHaveLength(expected.length * 2);
+
+  for (const [stem, extension, format] of expected) {
+    for (const [suffix, width] of [
+      ["", 16],
+      ["-8", 8],
+    ] as const) {
+      const metadata = await sharp(join(output, `${stem}${suffix}.${extension}`)).metadata();
+
+      expect(metadata.format).toBe(format);
+      expect(metadata.width).toBe(width);
+    }
+  }
+
+  expect((await sharp(join(output, "moving.gif")).metadata()).pages).toBe(2);
+
+  const rejected = join(root, "keep-lossless");
+
+  const lossless = await execImg([
+    "optimize",
+    join(source, "photo.jpg"),
+    "-o",
+    rejected,
+    "--lossless",
+    "--json",
+  ]);
+
+  expect(lossless.status).toBe(1);
+  expect(decodeError(lossless.stdout).error).toContain("does not support lossless");
+  expect(existsSync(rejected)).toBe(false);
+});
 
 test.concurrent("webp effort 4 (Highway) and effort 6 (libwebp) both produce valid outputs and quality changes encoding", async () => {
   const file = join(source, "photo.jpg");
@@ -1314,8 +1393,8 @@ test.concurrent("single-file input, multi-input positional args, and self-overwr
 
   expect(multiRes.status).toBe(0);
   expect(decodeRows(multiRes.stdout)).toHaveLength(2);
-  expect(existsSync(join(multiOut, "photo.webp"))).toBe(true);
-  expect(existsSync(join(multiOut, "second.webp"))).toBe(true);
+  expect(existsSync(join(multiOut, "photo.jpg"))).toBe(true);
+  expect(existsSync(join(multiOut, "second.png"))).toBe(true);
 
   // Self-overwrite rejected even with --overwrite
   const originalB = readFileSync(fileB);
@@ -2263,7 +2342,7 @@ test.concurrent("img inspect accepts directories, with --recursive for subdirect
 
 test.concurrent("human output explains skips and limited sizes, using relative paths unless --verbose", async () => {
   const input = join("input", "nested", "second.png");
-  const output = join("human-out", "second.webp");
+  const output = join("human-out", "second.png");
   const args = ["optimize", input, "-o", "human-out", "--width", "2000"];
 
   const first = await execImg(args);
