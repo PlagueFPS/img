@@ -7,10 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputFormat {
-    #[default]
     Webp,
     Avif,
     Jpeg,
@@ -33,6 +32,16 @@ impl OutputFormat {
 
     pub const fn supports_lossless(self) -> bool {
         !matches!(self, Self::Jpeg | Self::Gif)
+    }
+
+    pub(crate) fn check_lossless(self) -> Result<(), CoreError> {
+        if self.supports_lossless() {
+            return Ok(());
+        }
+        Err(CoreError::InvalidConfig(format!(
+            "{} does not support lossless encoding of arbitrary source pixels. Use --format png, webp, avif, or tiff.",
+            self.as_str().to_uppercase()
+        )))
     }
 }
 
@@ -208,7 +217,8 @@ pub struct OptimizeConfig {
     pub inputs: Vec<PathBuf>,
     pub output: PathBuf,
     pub move_dir: Option<PathBuf>,
-    pub format: OutputFormat,
+    /// `None` keeps the format of each input.
+    pub format: Option<OutputFormat>,
     pub quality: u8,
     pub effort: u8,
     pub compression: u8,
@@ -244,7 +254,7 @@ impl OptimizeConfig {
             inputs,
             output,
             move_dir: None,
-            format: OutputFormat::Webp,
+            format: None,
             quality: 80,
             effort: 4,
             compression: 9,
@@ -305,11 +315,10 @@ impl OptimizeConfig {
                 "All --sizes widths must be positive integers.".to_owned(),
             ));
         }
-        if self.lossless && !self.format.supports_lossless() {
-            return Err(CoreError::InvalidConfig(format!(
-                "{} does not support lossless encoding of arbitrary source pixels. Use PNG, WebP, AVIF, or TIFF.",
-                self.format.as_str().to_uppercase()
-            )));
+        if self.lossless
+            && let Some(format) = self.format
+        {
+            format.check_lossless()?;
         }
         Ok(())
     }
@@ -328,6 +337,7 @@ pub struct Job {
     pub source: PathBuf,
     pub output: PathBuf,
     pub archive: Option<PathBuf>,
+    pub format: OutputFormat,
     pub resize: ResizeSpec,
 }
 

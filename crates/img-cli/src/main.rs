@@ -142,9 +142,9 @@ struct OptimizeArgs {
     #[arg(long = "move", value_name = "DIR")]
     move_dir: Option<PathBuf>,
 
-    /// Output format.
-    #[arg(short = 'f', long = "format", value_enum, default_value_t = FormatArg::Webp)]
-    format: FormatArg,
+    /// Output format. Defaults to the format of each input (PNG for SVG inputs).
+    #[arg(short = 'f', long = "format", value_enum)]
+    format: Option<FormatArg>,
 
     /// WebP/AVIF/JPEG/TIFF quality, 1 to 100.
     #[arg(
@@ -467,7 +467,7 @@ fn run_optimize(args: OptimizeArgs, processor: &(dyn ImageProcessor + Sync)) -> 
         inputs,
         output,
         move_dir: args.move_dir,
-        format: args.format.into(),
+        format: args.format.map(Into::into),
         quality: args.quality,
         effort: args.effort,
         compression: args.compression,

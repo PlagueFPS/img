@@ -159,7 +159,8 @@ fn planner_rejects_case_insensitive_output_collision() {
     write_bytes(&src.join("Photo.jpg"), b"jpg");
     write_bytes(&src.join("photo.png"), b"png");
 
-    let cfg = OptimizeConfig::new(vec![src], out);
+    let mut cfg = OptimizeConfig::new(vec![src], out);
+    cfg.format = Some(OutputFormat::Webp);
     let err = plan(&cfg).unwrap_err();
     assert!(err.to_string().contains("same output"));
 }
@@ -234,12 +235,63 @@ fn planner_handles_recursive_exclude_sizes_dedupe_and_multi_input() {
     assert_eq!(jobs[0].resize, ResizeSpec::Configured);
     assert_eq!(jobs[1].resize, ResizeSpec::Width { width: 800 });
     assert_eq!(jobs[2].resize, ResizeSpec::Width { width: 400 });
-    assert!(jobs[1].output.ends_with("a-800.webp"));
-    assert!(jobs[2].output.ends_with("a-400.webp"));
+    assert!(jobs[1].output.ends_with("a-800.JPG"));
+    assert!(jobs[2].output.ends_with("a-400.JPG"));
     assert!(jobs.iter().all(|j| !j.source.ends_with("b.jpg")));
     assert!(jobs.iter().all(|j| !j.source.ends_with("d.png")));
     assert!(jobs.iter().any(|j| j.source.ends_with("e.png")));
     assert!(jobs.iter().any(|j| j.source.ends_with("solo.png")));
+}
+
+#[test]
+fn planner_keeps_the_input_format_and_extension_by_default() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let out = dir.path().join("out");
+    let expected = [
+        ("a.JPG", "a.JPG", OutputFormat::Jpeg),
+        ("a.jpeg", "a.jpeg", OutputFormat::Jpeg),
+        ("b.png", "b.png", OutputFormat::Png),
+        ("c.webp", "c.webp", OutputFormat::Webp),
+        ("d.avif", "d.avif", OutputFormat::Avif),
+        ("e.tif", "e.tif", OutputFormat::Tiff),
+        ("e.tiff", "e.tiff", OutputFormat::Tiff),
+        ("f.gif", "f.gif", OutputFormat::Gif),
+        ("g.svg", "g.png", OutputFormat::Png),
+    ];
+    for (input, ..) in expected {
+        write_bytes(&src.join(input), b"x");
+    }
+
+    let mut cfg = OptimizeConfig::new(vec![src.clone()], out.clone());
+    let planned: Vec<_> = plan(&cfg)
+        .unwrap()
+        .into_iter()
+        .map(|job| (job.source, job.output, job.format))
+        .collect();
+    let canonical = dir.path().canonicalize().unwrap();
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|&(input, output, format)| {
+            (
+                canonical.join("src").join(input),
+                canonical.join("out").join(output),
+                format,
+            )
+        })
+        .collect();
+    assert_eq!(planned, expected);
+
+    // Kept formats that cannot be lossless are rejected up front, by name.
+    cfg.lossless = true;
+    let err = plan(&cfg).unwrap_err().to_string();
+    assert!(err.contains("a.JPG") && err.contains("does not support lossless"));
+
+    // A requested format applies to every input, with its usual extension.
+    let mut cfg = OptimizeConfig::new(vec![src.join("a.JPG")], out);
+    cfg.format = Some(OutputFormat::Jpeg);
+    let jobs = plan(&cfg).unwrap();
+    assert_eq!(jobs[0].output, canonical.join("out/a.jpeg"));
 }
 
 #[test]
@@ -263,7 +315,7 @@ fn executor_atomic_write_overwrite_and_skip() {
         results[0].outcome,
         JobOutcome::Optimized { bytes: 5, .. }
     ));
-    assert_eq!(fs::read(out.join("photo.webp")).unwrap(), b"small");
+    assert_eq!(fs::read(out.join("photo.jpg")).unwrap(), b"small");
 
     // Second run without overwrite skips
     let jobs = plan(&cfg).unwrap();
@@ -288,7 +340,7 @@ fn executor_atomic_write_overwrite_and_skip() {
         results[0].outcome,
         JobOutcome::Optimized { bytes: 7, .. }
     ));
-    assert_eq!(fs::read(out.join("photo.webp")).unwrap(), b"updated");
+    assert_eq!(fs::read(out.join("photo.jpg")).unwrap(), b"updated");
 }
 
 #[test]
@@ -313,7 +365,7 @@ fn executor_only_smaller_skips_larger_or_equal_outputs() {
             reason: SkipReason::NotSmaller
         }
     ));
-    assert!(!out.join("tiny.webp").exists());
+    assert!(!out.join("tiny.jpg").exists());
 }
 
 #[test]
@@ -498,14 +550,14 @@ fn config_validation_and_default_concurrency() {
     assert_eq!(default_concurrency(8), 6);
 
     let mut cfg = OptimizeConfig::new(vec![PathBuf::from(".")], PathBuf::from("out"));
-    cfg.format = OutputFormat::Jpeg;
+    cfg.format = Some(OutputFormat::Jpeg);
     cfg.lossless = true;
     assert!(cfg.validate().is_err());
 
-    cfg.format = OutputFormat::Gif;
+    cfg.format = Some(OutputFormat::Gif);
     assert!(cfg.validate().is_err());
 
-    cfg.format = OutputFormat::Webp;
+    cfg.format = Some(OutputFormat::Webp);
     assert!(cfg.validate().is_ok());
 }
 
@@ -628,7 +680,7 @@ fn executor_uses_spare_threads_within_images() {
     cfg.concurrency = 4;
     // With these done, two are left for four threads.
     for number in 0..3 {
-        write_bytes(&dir.path().join(format!("out/{number}.webp")), b"done");
+        write_bytes(&dir.path().join(format!("out/{number}.jpg")), b"done");
     }
     let processor = GroupingProcessor::default();
     let results = execute(&cfg, plan(&cfg).unwrap(), &processor);

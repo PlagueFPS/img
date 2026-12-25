@@ -1,6 +1,6 @@
 # @plaguefps/img
 
-A fast, safety-first Rust CLI (`img`) for inspecting, resizing, and converting images or directories to WebP, AVIF, JPEG, PNG, GIF, or TIFF. Distributed as standalone native binaries and thin platform npm packages.
+A fast, safety-first Rust CLI (`img`) for optimizing, inspecting, and resizing images or directories, and converting them to WebP, AVIF, JPEG, PNG, GIF, or TIFF. Distributed as standalone native binaries and thin platform npm packages.
 
 ## Install
 
@@ -15,6 +15,12 @@ bun add -g @plaguefps/img
 You can also run it without installing via `npx @plaguefps/img`, `pnpm dlx @plaguefps/img`, or `bunx @plaguefps/img`.
 
 ## Usage
+
+Optimize a directory, keeping each image's format and file name:
+
+```sh
+img optimize ./assets -o ./optimized
+```
 
 Convert and resize a single file (missing output directories are created automatically):
 
@@ -52,7 +58,7 @@ img upgrade
 ## Formats
 
 - **Inputs**: `.jpg`, `.jpeg`, `.png`, `.webp`, `.avif`, `.tif`, `.tiff`, `.gif`, and `.svg` (case-insensitive).
-- **Outputs**: `webp` (default), `avif`, `jpeg`, `png`, `gif`, and `tiff`.
+- **Outputs**: `webp`, `avif`, `jpeg`, `png`, `gif`, and `tiff`. Without `--format`, each output keeps the format and extension of its input, going by the file extension. SVG inputs become PNG, since SVG output is not supported.
 - **Animation & multipage**: Animated GIF -> GIF preserves all frames, delays, and loop counts (including resized outputs and `--sizes`). Animated GIF to other formats and animated WebP are not supported. Multipage TIFF converts the first page.
 
 ## Safety & Automation
@@ -86,7 +92,7 @@ Run `img optimize --help` or `img inspect --help` for the complete list of flags
 | ------------------------------------------ | --------------------------- | -------------------------------------------------------------------------------------------------------- |
 | `-s, --source`                             | `.`                         | Source file or directory (repeatable; positional inputs also accepted).                                  |
 | `-o, --output`                             | Required                    | Output directory.                                                                                        |
-| `-f, --format`                             | `webp`                      | Output format: `webp`, `avif`, `jpeg`, `png`, `gif`, `tiff`.                                             |
+| `-f, --format`                             | Same as input               | Output format: `webp`, `avif`, `jpeg`, `png`, `gif`, `tiff`.                                             |
 | `-q, --quality`                            | `80`                        | Quality (`1`–`100`) for WebP, AVIF, JPEG, and TIFF.                                                      |
 | `-e, --effort`                             | `4`                         | Encoder effort (`0`–`6`) for WebP and AVIF.                                                              |
 | `-w, --width`, `--height`                  | `0`                         | Target dimensions in pixels (`0` leaves unconstrained).                                                  |

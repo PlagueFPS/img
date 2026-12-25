@@ -1,24 +1,39 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::CoreError;
-use crate::types::{Job, OptimizeConfig, ResizeSpec, dedupe_sizes};
+use crate::types::{Job, OptimizeConfig, OutputFormat, ResizeSpec, dedupe_sizes};
 
-const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "avif", "tif", "tiff", "gif", "svg",
-];
+/// The output for an input when no format is requested.
+#[derive(Clone, Copy)]
+enum DefaultOutput {
+    /// The input's own format, under its own extension.
+    Same(OutputFormat),
+    /// The input's format cannot be written, so it becomes this one.
+    Converted(OutputFormat),
+}
+
+/// Goes by the extension. Returns `None` for unsupported inputs.
+fn default_output(path: &Path) -> Option<DefaultOutput> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "jpg" | "jpeg" => DefaultOutput::Same(OutputFormat::Jpeg),
+        "png" => DefaultOutput::Same(OutputFormat::Png),
+        "webp" => DefaultOutput::Same(OutputFormat::Webp),
+        "avif" => DefaultOutput::Same(OutputFormat::Avif),
+        "tif" | "tiff" => DefaultOutput::Same(OutputFormat::Tiff),
+        "gif" => DefaultOutput::Same(OutputFormat::Gif),
+        // Lossless, and keeps transparency.
+        "svg" => DefaultOutput::Converted(OutputFormat::Png),
+        _ => return None,
+    })
+}
 
 pub fn is_supported_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            SUPPORTED_EXTENSIONS
-                .iter()
-                .any(|supported| ext.eq_ignore_ascii_case(supported))
-        })
+    default_output(path).is_some()
 }
 
 pub(crate) fn resolve_abs(path: &Path) -> Result<PathBuf, CoreError> {
@@ -109,7 +124,7 @@ fn format_output_path(
     output_root: &Path,
     relative: &Path,
     suffix: Option<u32>,
-    format: &str,
+    extension: &OsStr,
 ) -> PathBuf {
     let parent = relative.parent().unwrap_or_else(|| Path::new(""));
     let stem = relative.file_stem().unwrap_or_default();
@@ -118,7 +133,7 @@ fn format_output_path(
         file_name.push(format!("-{width}"));
     }
     file_name.push(".");
-    file_name.push(format);
+    file_name.push(extension);
     output_root.join(parent).join(file_name)
 }
 
@@ -217,23 +232,15 @@ pub fn plan(config: &OptimizeConfig) -> Result<Vec<Job>, CoreError> {
         };
 
         if file_type.is_file() {
-            if !is_supported_extension(&source) {
-                let ext = source
-                    .extension()
-                    .map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
-                return Err(CoreError::Planning(format!(
-                    "Unsupported input extension: {ext}"
-                )));
-            }
             add_jobs_for_file(
                 &source,
                 &base,
                 &output,
                 archive.as_deref(),
-                config.format.as_str(),
+                config,
                 &sizes,
                 &mut jobs,
-            );
+            )?;
         } else {
             for file in find_images(&source, config.recursive, &config.exclude)? {
                 add_jobs_for_file(
@@ -241,10 +248,10 @@ pub fn plan(config: &OptimizeConfig) -> Result<Vec<Job>, CoreError> {
                     &base,
                     &output,
                     archive.as_deref(),
-                    config.format.as_str(),
+                    config,
                     &sizes,
                     &mut jobs,
-                );
+                )?;
             }
         }
     }
@@ -259,28 +266,53 @@ fn add_jobs_for_file(
     base: &Path,
     output_root: &Path,
     archive_root: Option<&Path>,
-    format: &str,
+    config: &OptimizeConfig,
     sizes: &[u32],
     jobs: &mut Vec<Job>,
-) {
+) -> Result<(), CoreError> {
+    let source_ext = file.extension().unwrap_or_default();
+    let Some(default) = default_output(file) else {
+        let ext = file
+            .extension()
+            .map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
+        return Err(CoreError::Planning(format!(
+            "Unsupported input extension: {ext}"
+        )));
+    };
+    let (format, extension) = match (config.format, default) {
+        (Some(format), _) | (None, DefaultOutput::Converted(format)) => {
+            (format, OsStr::new(format.as_str()))
+        }
+        (None, DefaultOutput::Same(format)) => (format, source_ext),
+    };
+    if config.lossless {
+        format.check_lossless().map_err(|err| {
+            CoreError::Planning(format!("Cannot convert {}: {err}", file.display()))
+        })?;
+    }
+
     let relative = file.strip_prefix(base).unwrap_or(file);
     let archive_path = archive_root.map(|root| root.join(relative));
 
     jobs.push(Job {
         source: file.to_path_buf(),
-        output: format_output_path(output_root, relative, None, format),
+        output: format_output_path(output_root, relative, None, extension),
         archive: archive_path.clone(),
+        format,
         resize: ResizeSpec::Configured,
     });
 
     for &width in sizes {
         jobs.push(Job {
             source: file.to_path_buf(),
-            output: format_output_path(output_root, relative, Some(width), format),
+            output: format_output_path(output_root, relative, Some(width), extension),
             archive: archive_path.clone(),
+            format,
             resize: ResizeSpec::Width { width },
         });
     }
+
+    Ok(())
 }
 
 /// Lists the supported images in `directory`, in name order. Symlinks are ignored, and
