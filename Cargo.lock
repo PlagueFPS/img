@@ -829,7 +829,7 @@ checksum = "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a"
 
 [[package]]
 name = "img-cli"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -851,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "img-codecs"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "gif",
@@ -876,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "img-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "rayon",
  "schemars",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "img-highway"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "cc",
 ]
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "img-pipeline"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fast_image_resize",
  "img-codecs",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "img-webp"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "image",
  "img-highway",
